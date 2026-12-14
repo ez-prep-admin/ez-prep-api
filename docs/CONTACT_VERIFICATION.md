@@ -62,18 +62,13 @@ popup ever offers the wrong channel.
 The API does not rely on it: an email token is rejected on the phone paths,
 including sign-in, and the reverse.
 
-## Rollout
+## Phone number index
 
-1. On each database: `npm run users:migrate-phone-index` (dry run), resolve any
-   duplicate numbers, then `npm run users:migrate-phone-index -- --apply`.
-   Mongoose cannot build the unique index beside the old one and fails silently.
-2. Deploy the API, then the web app.
-3. Enable Email on the production widget only after both are live. The older
-   login popup would offer an email option, and the older API does not reject an
-   email token: it would create an account with the email as its phone number.
-
-To test before then, use a separate widget on the same MSG91 account and set its
-ID in the web app's local env.
+Mongoose builds `phoneNumber_unique` at startup. The build fails silently while
+two accounts share a number, so resolve duplicates first and confirm with
+`db.users.getIndexes()`. A database from before this change may also list the old
+`phoneNumber_1` index; it is redundant and can be dropped with
+`db.users.dropIndex('phoneNumber_1')`.
 
 ## Known limits
 

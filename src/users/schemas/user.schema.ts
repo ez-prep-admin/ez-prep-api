@@ -272,8 +272,7 @@ export const UserSchema = SchemaFactory.createForClass(User);
 
 // ─── Indexes ───────────────────────────────────────────────────────────────────
 // Unique across accounts. Partial, so users without a number never collide.
-// Replaces the old `phoneNumber_1` index: run `users:migrate-phone-index` first,
-// because Mongoose cannot build this one beside it and only fails silently.
+// The build fails silently while duplicate numbers exist.
 UserSchema.index(
   { phoneNumber: 1 },
   {
