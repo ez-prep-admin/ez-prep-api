@@ -32,6 +32,14 @@ import {
   TaxInvoiceDocument,
 } from '../invoices/schemas/tax-invoice.schema';
 import { MembershipTier } from '../common/enums/membership-tier.enum';
+import { isPlaceholderEmail } from './placeholder-email';
+import {
+  ContactKind,
+  ContactState,
+  isEmailVerified,
+  isPhoneVerified,
+  VERIFIED_CONTACTS,
+} from './verified-contact';
 
 export interface UserWithGoogleLink {
   user: UserResponseDto;
@@ -306,15 +314,70 @@ export class UsersService {
       }
     }
 
-    const updatedUser = await this.userModel
-      .findByIdAndUpdate(id, updateUserDto, { new: true })
-      .exec();
+    let updatedUser: UserDocument | null;
+    try {
+      updatedUser = await this.userModel
+        .findByIdAndUpdate(
+          id,
+          await this.withContactStamps(id, updateUserDto),
+          {
+            new: true,
+          },
+        )
+        .exec();
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        throw new ConflictException(
+          'User with this email or phone number already exists',
+        );
+      }
+      throw error;
+    }
 
     if (!updatedUser) {
       throw new NotFoundException(`User with ID "${id}" not found`);
     }
 
     return this.toResponseDto(updatedUser);
+  }
+
+  /**
+   * An admin changes contacts without an OTP, so a new value must not inherit
+   * the old one's verified stamp. Re-saving the same value keeps it.
+   */
+  private async withContactStamps(
+    id: string,
+    dto: UpdateUserDto,
+  ): Promise<Record<string, unknown>> {
+    if (dto.email === undefined && dto.phoneNumber === undefined) {
+      return { $set: { ...dto } };
+    }
+
+    const current = await this.userModel
+      .findById(id)
+      .select('email phoneNumber phoneVerifiedAt')
+      .lean()
+      .exec();
+    if (!current) {
+      throw new NotFoundException(`User with ID "${id}" not found`);
+    }
+
+    const $set: Record<string, unknown> = { ...dto };
+    const $unset: Record<string, 1> = {};
+    const phoneChanged =
+      dto.phoneNumber !== undefined && dto.phoneNumber !== current.phoneNumber;
+    const emailChanged = dto.email !== undefined && dto.email !== current.email;
+
+    if (phoneChanged) {
+      $unset.phoneVerifiedAt = 1;
+    } else if (emailChanged) {
+      Object.assign($set, preservedPhoneStamp(current));
+    }
+    if (emailChanged) {
+      $unset.emailVerifiedAt = 1;
+    }
+
+    return Object.keys($unset).length > 0 ? { $set, $unset } : { $set };
   }
 
   /**
@@ -336,6 +399,8 @@ export class UsersService {
           $unset: {
             phoneNumber: 1,
             googleSub: 1,
+            phoneVerifiedAt: 1,
+            emailVerifiedAt: 1,
           },
         },
         { new: true },
@@ -496,34 +561,155 @@ export class UsersService {
   // ── Extended profile ──────────────────────────────────────────────────────
 
   /**
+   * Attach a phone number whose ownership was just proven by a mobile OTP.
+   * See `attachVerifiedContact` for the rules.
+   */
+  setVerifiedPhone(
+    userId: string,
+    phoneNumber: string,
+  ): Promise<UserResponseDto> {
+    return this.attachVerifiedContact(userId, 'phone', phoneNumber);
+  }
+
+  /**
+   * Attach an email address whose ownership was just proven by an email OTP.
+   * See `attachVerifiedContact` for the rules.
+   */
+  setVerifiedEmail(userId: string, email: string): Promise<UserResponseDto> {
+    return this.attachVerifiedContact(
+      userId,
+      'email',
+      email.trim().toLowerCase(),
+    );
+  }
+
+  /** Record that an OTP sign-in proved the account's number. */
+  async markPhoneVerified(userId: string, phoneNumber: string): Promise<void> {
+    await this.userModel
+      .updateOne(
+        { _id: userId, phoneNumber, phoneVerifiedAt: null },
+        { $set: { phoneVerifiedAt: new Date() } },
+      )
+      .exec();
+  }
+
+  /**
+   * - A verified value is set once and cannot be replaced by the student.
+   * - An unverified value (or none) can be verified or replaced.
+   * - A value owned by another account is refused; accounts are never merged.
+   */
+  private async attachVerifiedContact(
+    userId: string,
+    kind: ContactKind,
+    value: string,
+  ): Promise<UserResponseDto> {
+    const contact = VERIFIED_CONTACTS[kind];
+    const user = await this.userModel.findById(userId).exec();
+    if (!user || user.isDeleted || !user.isActive) {
+      throw new NotFoundException(`User with ID "${userId}" not found`);
+    }
+
+    const sameValue = user[contact.field] === value;
+    if (!sameValue && contact.isVerified(user)) {
+      throw contactConflict(contact.alreadySet);
+    }
+
+    const owner = await this.userModel
+      .findOne({ [contact.field]: value, _id: { $ne: user._id } })
+      .select('_id')
+      .lean()
+      .exec();
+    if (owner) {
+      throw contactConflict(contact.inUse);
+    }
+
+    if (sameValue && user[contact.stamp]) {
+      return this.findOne(userId);
+    }
+
+    // Match on what was just read, so a concurrent request that changed the
+    // contact or verified it first cannot be overwritten.
+    const unchanged: FilterQuery<UserDocument> = {
+      _id: user._id,
+      isActive: true,
+      isDeleted: { $ne: true },
+    };
+    for (const field of [contact.field, ...contact.proofFields]) {
+      unchanged[field] = user[field] ?? null;
+    }
+
+    let matched: number;
+    try {
+      const result = await this.userModel
+        .updateOne(unchanged, {
+          $set: {
+            ...(kind === 'email' ? preservedPhoneStamp(user) : {}),
+            [contact.field]: value,
+            [contact.stamp]: new Date(),
+          },
+        })
+        .exec();
+      matched = result.matchedCount;
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        throw contactConflict(contact.inUse);
+      }
+      throw error;
+    }
+
+    if (matched === 0) {
+      throw contactConflict({
+        error: 'CONTACT_CHANGED',
+        message: 'Your account changed while verifying. Please try again.',
+      });
+    }
+
+    return this.findOne(userId);
+  }
+
+  /**
+   * `PATCH /users/me` cannot add or change an email: Google sign-in links
+   * accounts by email, so an unproven address could capture another person's
+   * sign-in. A client re-sending the current real email is ignored.
+   */
+  private async assertEmailUnchanged(
+    id: string,
+    email: unknown,
+  ): Promise<void> {
+    const current = await this.userModel
+      .findById(id)
+      .select('email')
+      .lean()
+      .exec();
+    if (!current) {
+      throw new NotFoundException(`User with ID "${id}" not found`);
+    }
+
+    const sent = typeof email === 'string' ? email.trim().toLowerCase() : null;
+    if (sent !== current.email || isPlaceholderEmail(current.email)) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'EMAIL_VERIFICATION_REQUIRED',
+        message: 'Verify your email with a code to add it.',
+      });
+    }
+  }
+
+  /**
    * Single-call update for the authenticated user's own profile.
-   * Handles both core identity fields (name, email, phone) and extended
+   * Handles the name and extended
    * profile fields (bio, avatar, location, target exam, etc.) in one DB write.
    */
   async updateMe(id: string, dto: UpdateMeDto): Promise<UserResponseDto> {
-    // Uniqueness check for email / phone (exclude the caller's own document)
-    if (dto.email || dto.phoneNumber) {
-      const conflict = await this.userModel.findOne({
-        _id: { $ne: id },
-        $or: [
-          ...(dto.email ? [{ email: dto.email }] : []),
-          ...(dto.phoneNumber ? [{ phoneNumber: dto.phoneNumber }] : []),
-        ],
-      });
-      if (conflict) {
-        throw new ConflictException(
-          'Another account already uses this email or phone number',
-        );
-      }
+    if (dto.email !== undefined) {
+      await this.assertEmailUnchanged(id, dto.email);
     }
 
     const $set: Record<string, unknown> = {};
     const $unset: Record<string, 1> = {};
 
-    // Core identity
+    // Core identity. Email and phone are only set through an OTP.
     if (dto.name !== undefined) $set.name = dto.name;
-    if (dto.email !== undefined) $set.email = dto.email;
-    if (dto.phoneNumber !== undefined) $set.phoneNumber = dto.phoneNumber;
 
     // Extended profile
     if (dto.bio !== undefined) $set.bio = dto.bio;
@@ -955,6 +1141,12 @@ export class UsersService {
       obj.targetExamRemainingDays = Math.max(0, Math.ceil(diff / 86_400_000));
     }
 
+    // Computed before the Google subject and the timestamps are stripped.
+    obj.phoneVerified = isPhoneVerified(obj as ContactState);
+    obj.emailVerified = isEmailVerified(obj as ContactState);
+    delete obj.phoneVerifiedAt;
+    delete obj.emailVerifiedAt;
+
     // Never leak password hashes, the Google subject, checkout billing,
     // or the prompt-dismissal counters.
     delete obj.passwordHash;
@@ -984,6 +1176,27 @@ export class UsersService {
       googleSub,
     };
   }
+}
+
+function contactConflict(body: {
+  error: string;
+  message: string;
+}): ConflictException {
+  return new ConflictException({ statusCode: 409, ...body });
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (error as { code?: number })?.code === 11000;
+}
+
+/**
+ * Stamp a number that is only proven by its placeholder email, before that
+ * email is replaced and the proof disappears.
+ */
+function preservedPhoneStamp(user: ContactState): { phoneVerifiedAt?: Date } {
+  return !user.phoneVerifiedAt && isPhoneVerified(user)
+    ? { phoneVerifiedAt: new Date() }
+    : {};
 }
 
 function currentTargetExamIds(user: UserDocument): string[] {

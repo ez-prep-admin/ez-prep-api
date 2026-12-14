@@ -1,7 +1,6 @@
 import {
   IsOptional,
   IsString,
-  IsEmail,
   IsEnum,
   IsDateString,
   MinLength,
@@ -12,19 +11,19 @@ import {
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsValidPhone } from '../../common/validators/is-valid-phone.validator';
 import { IsProperName } from '../../common/validators/is-proper-name.validator';
 import { Gender } from '../../common/enums/gender.enum';
 import { LocationDto } from './update-profile.dto';
 
 /**
  * Unified DTO for the authenticated user to update their own profile.
- * Covers both core identity fields (name / email / phone) and extended
- * profile fields (bio, avatar, location, target exam, etc.) in a single
- * request — so the frontend needs just one PATCH /users/me call.
+ * Covers the name and extended profile fields (bio, avatar, location, target
+ * exam, etc.) in a single request.
  *
- * Note: uniqueness checks for email/phone are enforced at the service layer,
- * not here, so we intentionally omit @IsUniqueEmail / @IsUniquePhone.
+ * The phone number is intentionally absent: it can only be set by proving
+ * ownership with an OTP (POST /users/me/phone/verify). The email is likewise
+ * only set through POST /users/me/email/verify; it stays on this DTO so older
+ * clients that still send it get a clear error.
  */
 export class UpdateMeDto {
   // ── Core identity ─────────────────────────────────────────────────────────
@@ -53,34 +52,12 @@ export class UpdateMeDto {
   name?: string;
 
   @ApiPropertyOptional({
-    description: 'Email address',
-    example: 'rahul@example.com',
+    description:
+      'Not accepted: a new or different value is rejected with EMAIL_VERIFICATION_REQUIRED. Use POST /users/me/email/verify.',
+    deprecated: true,
   })
   @IsOptional()
-  @IsEmail({}, { message: 'Please provide a valid email address' })
-  @Transform(({ value }) =>
-    typeof value === 'string' ? value.trim().toLowerCase() : value,
-  )
-  email?: string;
-
-  @ApiPropertyOptional({
-    description: 'Phone number with country code',
-    example: '+911234567890',
-  })
-  @IsOptional()
-  @IsString()
-  @IsValidPhone({
-    message: 'Please provide a valid phone number with country code',
-  })
-  @Transform(({ value }) => {
-    if (typeof value === 'string') {
-      let cleaned = value.trim().replace(/[^\d+]/g, '');
-      if (!cleaned.startsWith('+')) cleaned = '+' + cleaned;
-      return cleaned;
-    }
-    return value;
-  })
-  phoneNumber?: string;
+  email?: unknown;
 
   // ── Extended profile ──────────────────────────────────────────────────────
 

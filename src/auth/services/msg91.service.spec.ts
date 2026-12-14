@@ -119,4 +119,86 @@ describe('Msg91Service', () => {
       });
     });
   });
+
+  const reply = (body: unknown) =>
+    mockFetch.mockResolvedValue({
+      ok: true,
+      text: async () =>
+        typeof body === 'string' ? body : JSON.stringify(body),
+    });
+
+  describe('phone path', () => {
+    it.each([
+      ['message field', { type: 'success', message: 'me@example.com' }],
+      ['data.email', { type: 'success', data: { email: 'me@example.com' } }],
+      ['plain text', 'me@example.com'],
+    ])('rejects an email token (%s)', async (_label, body) => {
+      const service = await createService();
+      reply(body);
+
+      await expect(service.verifyAccessToken('tok')).rejects.toMatchObject({
+        status: HttpStatus.UNAUTHORIZED,
+      });
+    });
+
+    it('prefers data.mobile over the message text', async () => {
+      const service = await createService();
+      reply({
+        type: 'success',
+        message: 'OTP verified successfully',
+        data: { mobile: '919876543210' },
+      });
+
+      await expect(service.verifyAccessToken('tok')).resolves.toBe(
+        '+919876543210',
+      );
+    });
+  });
+
+  describe('verifyEmailAccessToken', () => {
+    it.each([
+      ['message', { type: 'success', message: 'Me@Example.com' }],
+      ['data.email', { type: 'success', data: { email: 'me@example.com' } }],
+      [
+        'data.identifier',
+        { type: 'success', data: { identifier: 'me@example.com' } },
+      ],
+      ['top-level email', { email: 'me@example.com' }],
+      ['plain text', ' me@example.com '],
+    ])('reads the address from %s, lowercased', async (_label, body) => {
+      const service = await createService();
+      reply(body);
+
+      await expect(service.verifyEmailAccessToken('tok')).resolves.toBe(
+        'me@example.com',
+      );
+    });
+
+    it.each([
+      ['a phone token', { type: 'success', message: '919876543210' }],
+      ['an error reply', { type: 'error', message: 'me@example.com' }],
+      ['an empty body', ''],
+      ['JSON null', 'null'],
+    ])('rejects %s', async (_label, body) => {
+      const service = await createService();
+      reply(body);
+
+      await expect(service.verifyEmailAccessToken('tok')).rejects.toMatchObject(
+        { status: HttpStatus.UNAUTHORIZED },
+      );
+    });
+
+    it('reports an unreachable provider as a server error', async () => {
+      const service = await createService();
+      mockFetch.mockResolvedValue({ ok: false, status: 502 });
+      await expect(service.verifyEmailAccessToken('tok')).rejects.toMatchObject(
+        { status: HttpStatus.INTERNAL_SERVER_ERROR },
+      );
+
+      mockFetch.mockRejectedValue(new Error('network'));
+      await expect(service.verifyEmailAccessToken('tok')).rejects.toMatchObject(
+        { status: HttpStatus.INTERNAL_SERVER_ERROR },
+      );
+    });
+  });
 });
