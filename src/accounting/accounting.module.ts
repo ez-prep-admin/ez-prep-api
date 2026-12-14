@@ -17,6 +17,9 @@ import { User, UserSchema } from '../users/schemas/user.schema';
 import { AccountingController } from './accounting.controller';
 import { AccountingSnapshotCache } from './accounting-snapshot.cache';
 import { AccountingService } from './accounting.service';
+import { PaymentReportCache } from './payments/payment-report.cache';
+import { PaymentReportController } from './payments/payment-report.controller';
+import { PaymentReportService } from './payments/payment-report.service';
 
 @Module({
   imports: [
@@ -31,7 +34,12 @@ import { AccountingService } from './accounting.service';
       { name: TaxInvoice.name, schema: TaxInvoiceSchema },
     ]),
   ],
-  controllers: [AccountingController],
-  providers: [AccountingService, AccountingSnapshotCache],
+  controllers: [AccountingController, PaymentReportController],
+  providers: [
+    AccountingService,
+    AccountingSnapshotCache,
+    PaymentReportService,
+    PaymentReportCache,
+  ],
 })
 export class AccountingModule {}
