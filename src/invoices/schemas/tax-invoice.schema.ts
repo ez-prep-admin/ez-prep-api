@@ -122,6 +122,8 @@ export const TaxInvoiceSchema = SchemaFactory.createForClass(TaxInvoice);
 TaxInvoiceSchema.index({ invoiceNumber: 1 }, { unique: true });
 TaxInvoiceSchema.index({ orderId: 1 }, { unique: true });
 TaxInvoiceSchema.index({ userId: 1, issuedAt: -1 });
+/** GST reporting period. */
+TaxInvoiceSchema.index({ issuedAt: 1 });
 TaxInvoiceSchema.index({
   invoiceSeriesPrefix: 1,
   financialYear: 1,
