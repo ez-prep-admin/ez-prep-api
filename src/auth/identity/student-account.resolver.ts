@@ -8,6 +8,7 @@ import { UsersService, UserWithGoogleLink } from '../../users/users.service';
 import { UserResponseDto } from '../../users/dto/user-response.dto';
 import { CreateUserDto } from '../../users/dto/create-user.dto';
 import { UserRole } from '../../common/enums/user-role.enum';
+import { placeholderEmailFor } from '../../users/placeholder-email';
 import {
   StudentAuthProvider,
   VerifiedStudentIdentity,
@@ -44,12 +45,11 @@ export class StudentAccountResolver {
 
     const existingUser = await this.usersService.findByPhone(phoneNumber);
     if (existingUser) {
-      this.assertStudentCanSignIn(existingUser);
-      return { user: existingUser, isNewUser: false };
+      return this.signInByPhone(existingUser, phoneNumber);
     }
 
     const tempName = `User ${phoneNumber.slice(-4)}`;
-    const tempEmail = `user${phoneNumber.replace(/\D/g, '')}@temp.ezprep.com`;
+    const tempEmail = placeholderEmailFor(phoneNumber);
     const createUserDto: CreateUserDto = {
       name: tempName,
       email: tempEmail,
@@ -58,10 +58,45 @@ export class StudentAccountResolver {
 
     try {
       const user = await this.usersService.create(createUserDto);
+      await this.stampPhoneVerified(user.id, phoneNumber);
       return { user, isNewUser: true };
     } catch (error) {
+      if (error instanceof ConflictException) {
+        // Two first sign-ins for one number raced; the unique index let one
+        // win. Sign the other into that account.
+        const winner = await this.usersService.findByPhone(phoneNumber);
+        if (winner) {
+          return this.signInByPhone(winner, phoneNumber);
+        }
+      }
       this.logger.error('Failed to create new user:', error.message);
       throw new UnauthorizedException('Failed to create user account');
+    }
+  }
+
+  private async signInByPhone(
+    user: UserResponseDto,
+    phoneNumber: string,
+  ): Promise<ResolvedStudentAccount> {
+    this.assertStudentCanSignIn(user);
+    await this.stampPhoneVerified(user.id, phoneNumber);
+    return { user, isNewUser: false };
+  }
+
+  /**
+   * An OTP sign-in proves ownership of the number. Recording that must never
+   * block signing in, so a failure is logged and swallowed.
+   */
+  private async stampPhoneVerified(
+    userId: string,
+    phoneNumber: string,
+  ): Promise<void> {
+    try {
+      await this.usersService.markPhoneVerified(userId, phoneNumber);
+    } catch (error) {
+      this.logger.warn(
+        `Could not stamp phone as verified for ${userId}: ${error?.message}`,
+      );
     }
   }
 

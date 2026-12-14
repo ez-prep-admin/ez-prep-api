@@ -7,6 +7,7 @@ describe('StudentAccountResolver', () => {
   const users = {
     findByPhone: jest.fn(),
     create: jest.fn(),
+    markPhoneVerified: jest.fn(),
     findAuthByGoogleSub: jest.fn(),
     findAuthByEmail: jest.fn(),
     createGoogleUser: jest.fn(),
@@ -40,6 +41,48 @@ describe('StudentAccountResolver', () => {
 
       expect(result).toEqual({ user: student, isNewUser: false });
       expect(users.create).not.toHaveBeenCalled();
+      expect(users.markPhoneVerified).toHaveBeenCalledWith(
+        student.id,
+        student.phoneNumber,
+      );
+    });
+
+    it('still signs in when stamping the number fails', async () => {
+      users.findByPhone.mockResolvedValue(student);
+      users.markPhoneVerified.mockRejectedValueOnce(new Error('db down'));
+
+      await expect(
+        resolver.resolve({
+          provider: StudentAuthProvider.OTP,
+          phoneNumber: student.phoneNumber,
+        }),
+      ).resolves.toEqual({ user: student, isNewUser: false });
+    });
+
+    it('joins the account that won a concurrent first sign-in', async () => {
+      users.findByPhone
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(student);
+      users.create.mockRejectedValue(new ConflictException('exists'));
+
+      await expect(
+        resolver.resolve({
+          provider: StudentAuthProvider.OTP,
+          phoneNumber: student.phoneNumber,
+        }),
+      ).resolves.toEqual({ user: student, isNewUser: false });
+    });
+
+    it('fails when a conflict has no account for the number', async () => {
+      users.findByPhone.mockResolvedValue(null);
+      users.create.mockRejectedValue(new ConflictException('exists'));
+
+      await expect(
+        resolver.resolve({
+          provider: StudentAuthProvider.OTP,
+          phoneNumber: student.phoneNumber,
+        }),
+      ).rejects.toThrow('Failed to create user account');
     });
 
     it('creates a student when the phone number is new', async () => {
@@ -57,6 +100,10 @@ describe('StudentAccountResolver', () => {
         phoneNumber: '+911234567890',
       });
       expect(result.isNewUser).toBe(true);
+      expect(users.markPhoneVerified).toHaveBeenCalledWith(
+        student.id,
+        '+911234567890',
+      );
     });
 
     it('rejects inactive students and admins', async () => {

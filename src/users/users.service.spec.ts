@@ -380,6 +380,8 @@ describe('UsersService', () => {
           $unset: {
             phoneNumber: 1,
             googleSub: 1,
+            phoneVerifiedAt: 1,
+            emailVerifiedAt: 1,
           },
         },
         { new: true },
@@ -503,8 +505,8 @@ describe('UsersService', () => {
   });
 
   describe('updateMe', () => {
-    it('should update profile fields', async () => {
-      mockUserModel.findOne.mockResolvedValue(null);
+    it('should update profile fields and never write email or phone', async () => {
+      mockUserModel.findById.mockReturnValue(chain({ email: 'n@e.com' }));
       mockUserModel.findByIdAndUpdate.mockReturnValue(
         chain(
           mockUserDocument({
@@ -518,8 +520,8 @@ describe('UsersService', () => {
 
       const result = await service.updateMe(OID, {
         name: 'New',
-        email: 'n@e.com',
-        phoneNumber: '+111',
+        email: ' N@E.com ',
+        phoneNumber: '+919876543210',
         bio: 'hi',
         avatarUrl: 'http://a',
         dateOfBirth: '2000-01-01',
@@ -529,13 +531,40 @@ describe('UsersService', () => {
       } as any);
 
       expect(result).toBeDefined();
+      const [, update] = mockUserModel.findByIdAndUpdate.mock.calls[0];
+      expect(update.$set).not.toHaveProperty('email');
+      expect(update.$set).not.toHaveProperty('phoneNumber');
     });
 
-    it('should throw ConflictException', async () => {
-      mockUserModel.findOne.mockResolvedValue({ _id: 'other' });
+    it.each([
+      ['a different email', 'mine@example.com', 'taken@example.com'],
+      [
+        'an email on a phone-only account',
+        'user919876543210@temp.ezprep.com',
+        'new@example.com',
+      ],
+      [
+        'the placeholder itself',
+        'user919876543210@temp.ezprep.com',
+        'user919876543210@temp.ezprep.com',
+      ],
+      ['an empty email', 'mine@example.com', ''],
+    ])('rejects %s and writes nothing', async (_label, stored, sent) => {
+      mockUserModel.findById.mockReturnValue(chain({ email: stored }));
+
       await expect(
-        service.updateMe(OID, { email: 'taken@example.com' }),
-      ).rejects.toThrow(ConflictException);
+        service.updateMe(OID, { name: 'X', email: sent }),
+      ).rejects.toMatchObject({
+        response: { error: 'EMAIL_VERIFICATION_REQUIRED' },
+      });
+      expect(mockUserModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects an email change for a missing account', async () => {
+      mockUserModel.findById.mockReturnValue(chain(null));
+      await expect(service.updateMe(OID, { email: 'a@b.com' })).rejects.toThrow(
+        NotFoundException,
+      );
     });
 
     it('should throw NotFoundException', async () => {
@@ -1153,6 +1182,260 @@ describe('UsersService', () => {
         mockUserModel.findByIdAndUpdate.mock.calls[1][1].$set
           .targetExamPromptDismissals;
       expect(incremented[0].count).toBe(2);
+    });
+  });
+
+  describe('verified contacts', () => {
+    const PHONE = '+919876543210';
+    const EMAIL = 'me@example.com';
+    const PLACEHOLDER = 'user919876543210@temp.ezprep.com';
+
+    const account = (data: Record<string, unknown> = {}) =>
+      mockUserDocument({ isActive: true, email: EMAIL, ...data });
+
+    /** The account on every read, `owner` for the uniqueness lookup. */
+    function given(user: unknown, owner: unknown = null, matchedCount = 1) {
+      mockUserModel.findById.mockReturnValue(chain(user));
+      mockUserModel.findOne.mockReturnValue(chain(owner));
+      mockUserModel.updateOne.mockReturnValue(chain({ matchedCount }));
+    }
+
+    const written = () => mockUserModel.updateOne.mock.calls[0];
+
+    describe.each([
+      {
+        kind: 'phone',
+        field: 'phoneNumber',
+        stamp: 'phoneVerifiedAt',
+        value: PHONE,
+        other: '+919000000000',
+        alreadySet: 'PHONE_ALREADY_SET',
+        inUse: 'PHONE_IN_USE',
+        attach: (value: string) => service.setVerifiedPhone(OID, value),
+      },
+      {
+        kind: 'email',
+        field: 'email',
+        stamp: 'emailVerifiedAt',
+        value: EMAIL,
+        other: 'other@example.com',
+        alreadySet: 'EMAIL_ALREADY_SET',
+        inUse: 'EMAIL_IN_USE',
+        attach: (value: string) => service.setVerifiedEmail(OID, value),
+      },
+    ])('$kind', ({ field, stamp, value, other, ...c }) => {
+      const blank = () => account({ [field]: undefined });
+
+      it('attaches and stamps a new value', async () => {
+        given(blank());
+
+        await c.attach(value);
+
+        const [filter, update] = written();
+        expect(filter).toMatchObject({ [field]: null, [stamp]: null });
+        expect(update.$set).toMatchObject({
+          [field]: value,
+          [stamp]: expect.any(Date),
+        });
+      });
+
+      it('replaces a value that was never verified', async () => {
+        given(account({ [field]: other }));
+
+        await c.attach(value);
+
+        expect(written()[0]).toMatchObject({ [field]: other });
+        expect(written()[1].$set[field]).toBe(value);
+      });
+
+      it('stamps the same value again', async () => {
+        given(account({ [field]: value }));
+
+        await c.attach(value);
+
+        expect(written()[1].$set[stamp]).toEqual(expect.any(Date));
+      });
+
+      it('does not write when the same value is already verified', async () => {
+        given(account({ [field]: value, [stamp]: new Date() }));
+
+        await expect(c.attach(value)).resolves.toBeDefined();
+        expect(mockUserModel.updateOne).not.toHaveBeenCalled();
+      });
+
+      it('never replaces a verified value', async () => {
+        given(account({ [field]: other, [stamp]: new Date() }));
+
+        await expect(c.attach(value)).rejects.toMatchObject({
+          response: { error: c.alreadySet },
+        });
+        expect(mockUserModel.updateOne).not.toHaveBeenCalled();
+      });
+
+      it('refuses a value owned by another account', async () => {
+        given(blank(), { _id: 'someone-else' });
+
+        await expect(c.attach(value)).rejects.toMatchObject({
+          response: { error: c.inUse },
+        });
+        expect(mockUserModel.updateOne).not.toHaveBeenCalled();
+      });
+
+      it('maps a duplicate-key race to the in-use error', async () => {
+        given(blank());
+        mockUserModel.updateOne.mockReturnValue({
+          exec: jest.fn().mockRejectedValue({ code: 11000 }),
+        });
+
+        await expect(c.attach(value)).rejects.toMatchObject({
+          response: { error: c.inUse },
+        });
+      });
+
+      it('passes other write errors through', async () => {
+        given(blank());
+        mockUserModel.updateOne.mockReturnValue({
+          exec: jest.fn().mockRejectedValue(new Error('db down')),
+        });
+
+        await expect(c.attach(value)).rejects.toThrow('db down');
+      });
+
+      it('asks for a retry when the account changed underneath', async () => {
+        given(blank(), null, 0);
+
+        await expect(c.attach(value)).rejects.toMatchObject({
+          response: { error: 'CONTACT_CHANGED' },
+        });
+      });
+
+      it.each([
+        ['missing', null],
+        ['deactivated', account({ isActive: false })],
+        ['deleted', account({ isDeleted: true })],
+      ])('refuses a %s account', async (_label, user) => {
+        given(user);
+
+        await expect(c.attach(value)).rejects.toThrow(NotFoundException);
+        expect(mockUserModel.updateOne).not.toHaveBeenCalled();
+      });
+    });
+
+    it('stores the email trimmed and lowercased', async () => {
+      given(account({ email: PLACEHOLDER }));
+
+      await service.setVerifiedEmail(OID, '  Me@Example.COM ');
+
+      expect(written()[1].$set.email).toBe(EMAIL);
+    });
+
+    it('treats a Google email as verified and will not replace it', async () => {
+      given(account({ googleSub: 'sub-1' }));
+
+      await expect(
+        service.setVerifiedEmail(OID, 'other@example.com'),
+      ).rejects.toMatchObject({ response: { error: 'EMAIL_ALREADY_SET' } });
+    });
+
+    it('keeps a phone verified when its placeholder email is replaced', async () => {
+      given(account({ email: PLACEHOLDER, phoneNumber: PHONE }));
+
+      await service.setVerifiedEmail(OID, EMAIL);
+
+      expect(written()[1].$set.phoneVerifiedAt).toEqual(expect.any(Date));
+    });
+
+    it('stamps a sign-in number only while it is unstamped', async () => {
+      mockUserModel.updateOne.mockReturnValue(chain({ matchedCount: 1 }));
+
+      await service.markPhoneVerified(OID, PHONE);
+
+      expect(written()).toEqual([
+        { _id: OID, phoneNumber: PHONE, phoneVerifiedAt: null },
+        { $set: { phoneVerifiedAt: expect.any(Date) } },
+      ]);
+    });
+
+    it.each([
+      [
+        'a phone-only account from before the stamp',
+        { email: PLACEHOLDER, phoneNumber: PHONE },
+        { phoneVerified: true, emailVerified: false },
+      ],
+      [
+        'a Google account with an unproven number',
+        { phoneNumber: PHONE, googleSub: 'sub-1' },
+        { phoneVerified: false, emailVerified: true },
+      ],
+      [
+        'an account that proved both',
+        {
+          phoneNumber: PHONE,
+          phoneVerifiedAt: new Date(),
+          emailVerifiedAt: new Date(),
+        },
+        { phoneVerified: true, emailVerified: true },
+      ],
+      [
+        'a typed, unproven email',
+        {},
+        { phoneVerified: false, emailVerified: false },
+      ],
+    ])('reports %s', async (_label, data, expected) => {
+      mockUserModel.findById.mockReturnValue(chain(account(data)));
+
+      const user = await service.findOne(OID);
+
+      expect(user).toMatchObject(expected);
+      expect(user).not.toHaveProperty('phoneVerifiedAt');
+      expect(user).not.toHaveProperty('emailVerifiedAt');
+      expect(user).not.toHaveProperty('googleSub');
+    });
+  });
+
+  describe('admin update and verified stamps', () => {
+    const current = {
+      email: 'user919876543210@temp.ezprep.com',
+      phoneNumber: '+919876543210',
+    };
+
+    beforeEach(() => {
+      mockUserModel.findOne.mockResolvedValue(null);
+      mockUserModel.findById.mockReturnValue(chain(current));
+      mockUserModel.findByIdAndUpdate.mockReturnValue(
+        chain(mockUserDocument({})),
+      );
+    });
+
+    const sentUpdate = () => mockUserModel.findByIdAndUpdate.mock.calls[0][1];
+
+    it('drops the stamp of a changed number', async () => {
+      await service.update(OID, { phoneNumber: '+919000000000' });
+
+      expect(sentUpdate().$unset).toEqual({ phoneVerifiedAt: 1 });
+    });
+
+    it('drops the email stamp but keeps the phone proven', async () => {
+      await service.update(OID, { email: 'new@example.com' });
+
+      expect(sentUpdate().$unset).toEqual({ emailVerifiedAt: 1 });
+      expect(sentUpdate().$set.phoneVerifiedAt).toEqual(expect.any(Date));
+    });
+
+    it('keeps stamps when the same values are saved again', async () => {
+      await service.update(OID, { ...current });
+
+      expect(sentUpdate()).toEqual({ $set: current });
+    });
+
+    it('reports a duplicate value as a conflict', async () => {
+      mockUserModel.findByIdAndUpdate.mockReturnValue({
+        exec: jest.fn().mockRejectedValue({ code: 11000 }),
+      });
+
+      await expect(
+        service.update(OID, { phoneNumber: '+919000000000' }),
+      ).rejects.toThrow(ConflictException);
     });
   });
 });

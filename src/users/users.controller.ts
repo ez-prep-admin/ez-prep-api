@@ -210,9 +210,9 @@ export class UsersController {
   @ApiOperation({
     summary: 'Update own profile',
     description:
-      'Single endpoint to update any combination of core identity fields (name, email, phone) ' +
-      'and extended profile fields (bio, avatar, date of birth, gender, location, target exam). ' +
-      'Only the fields provided in the request body are updated.',
+      'Single endpoint to update the name and extended profile fields (bio, avatar, date of birth, gender, location, target exam). ' +
+      'Only the fields provided in the request body are updated. ' +
+      'Email and phone number are set with an OTP: POST /users/me/email/verify and POST /users/me/phone/verify.',
   })
   @ApiResponse({
     status: 200,
@@ -220,8 +220,8 @@ export class UsersController {
     type: UserResponseDto,
   })
   @ApiBadRequestResponse({ description: 'Validation failed' })
-  @ApiConflictResponse({
-    description: 'Email or phone number already in use by another account',
+  @ApiBadRequestResponse({
+    description: 'Validation failed, or the email was changed without an OTP',
   })
   @ApiUnauthorizedResponse({ description: 'Authentication required' })
   async updateMe(

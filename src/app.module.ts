@@ -8,6 +8,7 @@ import { AppService } from './app.service';
 import { UsersModule } from './users/users.module';
 import { FeedbackModule } from './feedback/feedback.module';
 import { AuthModule } from './auth/auth.module';
+import { ContactVerificationModule } from './contact-verification/contact-verification.module';
 import { MockTestsModule } from './mock-tests/mock-tests.module';
 import { MockTestAttemptsModule } from './mock-test-attempts/mock-test-attempts.module';
 import { FullMockTestsModule } from './full-mock-tests/full-mock-tests.module';
@@ -111,6 +112,7 @@ const observeRootModule = createObserveRootModule();
     UsersModule,
     FeedbackModule,
     AuthModule,
+    ContactVerificationModule,
     MockTestsModule,
     MockTestAttemptsModule,
     FullMockTestsModule,

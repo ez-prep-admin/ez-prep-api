@@ -155,6 +155,17 @@ export class User {
   })
   phoneNumber?: string;
 
+  /** When ownership of `phoneNumber` was proven with an OTP (MSG91). */
+  @Prop()
+  phoneVerifiedAt?: Date;
+
+  /**
+   * When ownership of `email` was proven with an email OTP (MSG91).
+   * Google-linked accounts count as verified without it.
+   */
+  @Prop()
+  emailVerifiedAt?: Date;
+
   @Prop({
     type: String,
     lowercase: true,
@@ -260,7 +271,17 @@ export class User {
 export const UserSchema = SchemaFactory.createForClass(User);
 
 // ─── Indexes ───────────────────────────────────────────────────────────────────
-UserSchema.index({ phoneNumber: 1 }, { sparse: true });
+// Unique across accounts. Partial, so users without a number never collide.
+// Replaces the old `phoneNumber_1` index: run `users:migrate-phone-index` first,
+// because Mongoose cannot build this one beside it and only fails silently.
+UserSchema.index(
+  { phoneNumber: 1 },
+  {
+    name: 'phoneNumber_unique',
+    unique: true,
+    partialFilterExpression: { phoneNumber: { $type: 'string' } },
+  },
+);
 UserSchema.index({ username: 1 }, { unique: true, sparse: true });
 UserSchema.index({ googleSub: 1 }, { unique: true, sparse: true });
 UserSchema.index({ isActive: 1, isDeleted: 1 });

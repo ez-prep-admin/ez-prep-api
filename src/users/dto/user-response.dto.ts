@@ -73,6 +73,21 @@ export class UserResponseDto {
   @Expose()
   phoneNumber?: string;
 
+  @ApiProperty({
+    description: 'True once the phone number has been proven with an OTP',
+    example: true,
+  })
+  @Expose()
+  phoneVerified: boolean;
+
+  @ApiProperty({
+    description:
+      'True once the email has been proven with an OTP or comes from Google. Always false for the placeholder email of mobile-only accounts.',
+    example: true,
+  })
+  @Expose()
+  emailVerified: boolean;
+
   @ApiPropertyOptional({
     description: 'Admin username (admins only)',
     example: 'sharun',
