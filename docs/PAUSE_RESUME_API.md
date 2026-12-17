@@ -1,5 +1,7 @@
 # Mock Test Pause/Resume API Documentation
 
+> **Current behaviour (supersedes older text below):** pausing is allowed whenever time remains (no 10s refusal, no grace added to `timeConsumed`); once the timer is over, pause returns 400 `details.code = ATTEMPT_TIME_EXPIRED`. `GET /resume` still unpauses, now atomically and idempotently with `no-store` and prefetch refusal. **TODO (next mobile build):** move unpause to `POST /resume` and make the GET read-only. See `MOCK-TEST-ATTEMPTS.md`.
+
 For **session-wise full mocks** (per-subject timers, `sessions/complete`, `sessionOrder`), use **`docs/MOCK-TEST-ATTEMPTS.md`**. That is the student-app contract.
 
 This file documents pause/resume time accounting for the original **single-timer** (topic-wise / mixed) flow. Session-wise papers reuse pause/resume, but the clock is the **current session**, not `durationInMinutes` on the paper.

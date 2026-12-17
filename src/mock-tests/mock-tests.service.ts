@@ -38,6 +38,7 @@ import { AccessDto, toAccessDto } from '../access/to-access-dto';
 import { AccessDecisionReason } from '../common/enums/access-decision-reason.enum';
 import { updatedByFields } from '../common/types/to-actor-object-id';
 import { ImageLike, ImageUrlResolver } from '../aws/s3/image-url.resolver';
+import { getTimeoutVerdict } from '../mock-test-attempts/attempt-timing';
 import { questionTagNames } from '../questions/question-tag-names';
 import { sampleTopicWiseQuestionIds } from './topic-wise-question-sampler';
 
@@ -910,7 +911,10 @@ export class MockTestsService {
   /**
    * Calculate user attempt action for multiple mock tests efficiently
    * Determines whether user should START, RESUME, or RETAKE each test.
-   * For RESUME, also returns the ID of the latest active attempt.
+   * RESUME: a PAUSED attempt, or an IN_PROGRESS one that still has time (its
+   * id is returned as resumeAttemptId). An IN_PROGRESS attempt whose paper has
+   * timed out counts as completed. RETAKE is returned for any completed test
+   * regardless of `allowRetake`; start enforces that rule.
    * @param mockTestIds - Array of mock test IDs to check
    * @param userId - User ID to check attempts for
    * @returns Map of mock test ID to { action, resumeAttemptId? }
@@ -936,7 +940,11 @@ export class MockTestsService {
         user: new Types.ObjectId(userId),
         mockTest: { $in: mockTestIds.map(id => new Types.ObjectId(id)) },
       })
-      .select('mockTest status createdAt')
+      .select(
+        'mockTest status createdAt startedAt timeConsumed durationInMinutes ' +
+          'isSessionWise currentSessionIndex sessions.status ' +
+          'sessions.durationInMinutes sessions.startedAt sessions.timeConsumed',
+      )
       .sort({ createdAt: -1 })
       .lean()
       .exec();
@@ -960,10 +968,15 @@ export class MockTestsService {
         continue;
       }
 
-      // Find the latest attempt that is still active (IN_PROGRESS or PAUSED)
+      // Find the latest attempt that is still active (IN_PROGRESS or PAUSED).
+      // An IN_PROGRESS attempt whose whole paper has already run out of time is
+      // as good as expired (it is settled on the next resume/start), so it must
+      // not be offered as Resume. A section-level timeout stays resumable.
       const activeAttempt = testAttempts.find(
         attempt =>
-          attempt.status === 'PAUSED' || attempt.status === 'IN_PROGRESS',
+          attempt.status === 'PAUSED' ||
+          (attempt.status === 'IN_PROGRESS' &&
+            getTimeoutVerdict(attempt) !== 'PAPER'),
       );
 
       if (activeAttempt) {
@@ -976,7 +989,10 @@ export class MockTestsService {
 
       const hasCompletedAttempt = testAttempts.some(
         attempt =>
-          attempt.status === 'SUBMITTED' || attempt.status === 'EXPIRED',
+          attempt.status === 'SUBMITTED' ||
+          attempt.status === 'EXPIRED' ||
+          (attempt.status === 'IN_PROGRESS' &&
+            getTimeoutVerdict(attempt) === 'PAPER'),
       );
 
       if (hasCompletedAttempt) {

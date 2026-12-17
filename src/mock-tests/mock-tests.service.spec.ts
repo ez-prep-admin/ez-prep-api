@@ -752,6 +752,84 @@ describe('MockTestsService', () => {
       expect(map.get(EXAM_ID)?.action).toBe(UserAttemptAction.START);
     });
 
+    describe('timed-out in-progress attempts', () => {
+      const ago = (secs: number) => new Date(Date.now() - secs * 1000);
+      const row = (overrides: Record<string, unknown>) => ({
+        _id: { toString: () => ATTEMPT_ID },
+        mockTest: { toString: () => TEST_ID },
+        status: 'IN_PROGRESS',
+        startedAt: ago(30),
+        timeConsumed: 0,
+        durationInMinutes: 10,
+        isSessionWise: false,
+        ...overrides,
+      });
+
+      it('shows RETAKE, not a dead RESUME, once the paper has timed out', async () => {
+        attemptModel.find.mockReturnValue(
+          chainable([row({ startedAt: ago(3600) })]),
+        );
+        const map = await service.getUserAttemptActions([TEST_ID], USER_ID);
+        expect(map.get(TEST_ID)?.action).toBe(UserAttemptAction.RETAKE);
+        expect(map.get(TEST_ID)?.resumeAttemptId).toBeUndefined();
+      });
+
+      it('still shows RESUME while time remains', async () => {
+        attemptModel.find.mockReturnValue(chainable([row({})]));
+        const map = await service.getUserAttemptActions([TEST_ID], USER_ID);
+        expect(map.get(TEST_ID)).toEqual({
+          action: UserAttemptAction.RESUME,
+          resumeAttemptId: ATTEMPT_ID,
+        });
+      });
+
+      it('keeps RESUME for a paused attempt however old it is', async () => {
+        attemptModel.find.mockReturnValue(
+          chainable([row({ status: 'PAUSED', startedAt: ago(99999) })]),
+        );
+        const map = await service.getUserAttemptActions([TEST_ID], USER_ID);
+        expect(map.get(TEST_ID)?.action).toBe(UserAttemptAction.RESUME);
+      });
+
+      it('keeps RESUME when only a non-last section timed out', async () => {
+        attemptModel.find.mockReturnValue(
+          chainable([
+            row({
+              isSessionWise: true,
+              currentSessionIndex: 0,
+              sessions: [
+                {
+                  status: 'IN_PROGRESS',
+                  durationInMinutes: 5,
+                  startedAt: ago(3600),
+                  timeConsumed: 0,
+                },
+                { status: 'LOCKED', durationInMinutes: 5, timeConsumed: 0 },
+              ],
+            }),
+          ]),
+        );
+        const map = await service.getUserAttemptActions([TEST_ID], USER_ID);
+        expect(map.get(TEST_ID)?.action).toBe(UserAttemptAction.RESUME);
+      });
+
+      it('falls back to an older active attempt when the newest has timed out', async () => {
+        attemptModel.find.mockReturnValue(
+          chainable([
+            row({ startedAt: ago(3600) }),
+            row({
+              _id: { toString: () => '507f1f77bcf86cd799439098' },
+              status: 'PAUSED',
+            }),
+          ]),
+        );
+        const map = await service.getUserAttemptActions([TEST_ID], USER_ID);
+        expect(map.get(TEST_ID)?.resumeAttemptId).toBe(
+          '507f1f77bcf86cd799439098',
+        );
+      });
+    });
+
     it('should map EXPIRED as RETAKE', async () => {
       attemptModel.find.mockReturnValue(
         chainable([

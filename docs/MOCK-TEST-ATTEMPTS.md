@@ -66,7 +66,7 @@ Session-wise: pauses the **current session** timer. Answers are kept. Cannot ans
 - `timeConsumed` / `timeRemaining` describe the **running timer** — the current section on session-wise papers
 - `totalTimeConsumed` is the whole paper, summed across sections
 - Time spent paused is never charged, and pausing repeatedly does not inflate the total
-- Refused with 400 when fewer than 10 seconds remain — submit or complete-session instead
+- Allowed while any time remains. Once the timer has run out it returns 400 with `details.code = ATTEMPT_TIME_EXPIRED` — submit or complete-session instead (the client should do this automatically)
 
 After pausing, drop any locally cached attempt payload: the client clock is stale and `GET /:id` is the source of truth on the next load.
 
@@ -78,13 +78,17 @@ Not read-only. If the attempt is `PAUSED`, this **unpauses** it and resets the r
 
 Use this for: page reload, reconnect, returning from pause, and after `userAttemptAction === RESUME`.
 
+Safety while this stays a GET: the unpause is atomic and idempotent (a replayed or concurrent call does not reset the clock or add a second RESUME event), browser prefetch/prerender requests get 403, and the response is `Cache-Control: no-store`. Auth is Bearer-header only, so a cross-site request cannot carry credentials.
+
+> **TODO — fix together with the next mobile build:** move the unpause to `POST /:attemptId/resume` and make this GET read-only. It cannot change earlier because shipped web tabs and mobile builds rely on GET unpausing.
+
 Response shape matches start, plus:
 
 - `selectedOption` on answered questions
 - `timeElapsed` / `timeRemaining` for the **current session** if session-wise
 - Same `sessionOrder` / `sessions[].questionIds` as start
 
-If the attempt is already `SUBMITTED` or `EXPIRED`, this returns 400 — use `GET /:id` for results.
+If the attempt is already `SUBMITTED` or `EXPIRED`, this returns 400 — use `GET /:id` for results. The 400 carries `details.code`: `ATTEMPT_EXPIRED` (timed out / expired) or `ATTEMPT_NOT_RESUMABLE`. The message text is unchanged.
 
 ---
 
@@ -92,7 +96,9 @@ If the attempt is already `SUBMITTED` or `EXPIRED`, this returns 400 — use `GE
 
 **Session-wise only.** Mixed and topic-wise must use `POST /:attemptId/submit`.
 
-Must be `IN_PROGRESS` (resume first if paused).
+Must be `IN_PROGRESS` or `PAUSED`. A paused section is closed from its frozen time; there is no need to resume first (which would restart the clock).
+
+Optional body `{ "sessionIndex": <number> }` — the section the client is finishing. If the attempt has already moved past it, nothing advances and the current section is returned (`paperCompleted: false`, `nextSession`), so a retried call can never skip a section. Clients that send no body keep the old behaviour.
 
 | Result | Meaning | What the UI does |
 |---|---|---|
