@@ -8,6 +8,9 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  Header,
+  Headers,
+  ForbiddenException,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -19,6 +22,7 @@ import {
   ApiConflictResponse,
   ApiNotFoundResponse,
   ApiParam,
+  ApiBody,
 } from '@nestjs/swagger';
 import { MockTestAttemptsService } from './mock-test-attempts.service';
 import { StartAttemptDto } from './dto/start-attempt.dto';
@@ -30,6 +34,7 @@ import { AttemptDetailResponseDto } from './dto/attempt-detail-response.dto';
 import { ResumeAttemptResponseDto } from './dto/resume-attempt-response.dto';
 import { PauseAttemptResponseDto } from './dto/pause-attempt-response.dto';
 import { CompleteSessionResponseDto } from './dto/complete-session-response.dto';
+import { CompleteSessionDto } from './dto/complete-session.dto';
 import { SkipTimeout } from '../common/decorators/skip-timeout.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { GetUser } from '../auth/decorators/get-user.decorator';
@@ -232,7 +237,7 @@ Freezes the clock and keeps all saved answers. Cannot answer until resume.
 - Topic-wise / mixed: pauses the paper timer
 - Session-wise: pauses the **current session** timer only
 - \`timeConsumed\` / \`timeRemaining\` describe the **running timer** (current section when session-wise); \`totalTimeConsumed\` is the whole paper. Paused wall-clock time is never charged
-- Refused when less than 10s remain (network grace) — submit or complete-session instead
+- Allowed while any time remains. Once the timer has run out: 400 with \`details.code = ATTEMPT_TIME_EXPIRED\` — submit or complete-session instead
 - Continue with \`GET /mock-test-attempts/{attemptId}/resume\` (that call unpauses)
     `,
   })
@@ -277,7 +282,9 @@ Freezes the clock and keeps all saved answers. Cannot answer until resume.
 
 Locks the current subject (answers kept, not scored yet). The student cannot go back or skip ahead.
 
-**Before calling:** attempt must be \`IN_PROGRESS\`. If \`PAUSED\`, resume first.
+**Before calling:** attempt must be \`IN_PROGRESS\` or \`PAUSED\`. A paused section is closed from its frozen time; no resume is needed.
+
+**Optional body \`{ sessionIndex }\`:** the section the client is finishing. If the attempt has already moved past it, nothing advances and the current section is returned, so retries are safe.
 
 **After a session timer hits zero:** the server does **not** open the next subject by itself. The client must call this endpoint.
 
@@ -285,10 +292,11 @@ Locks the current subject (answers kept, not scored yet). The student cannot go 
 - \`paperCompleted: false\` — next subject is unlocked. \`nextSession\` has the same shape as resume: **full** \`questions\` array still. Filter with the new \`currentSessionIndex\` / \`sessionOrder\` / \`questionIds\`. Use \`nextSession.timeRemaining\` for the new timer.
 - \`paperCompleted: true\` — this was the last session. The **whole paper** is scored. Show \`results\` (same as submit). Do **not** call submit again.
 
-**Retry:** if this request times out, \`GET .../resume\` and inspect \`sessions[].status\` / \`currentSessionIndex\` before calling complete again. A successful complete followed by another complete will finish the **next** subject.
+**Retry:** send \`sessionIndex\` with every call. Without it, a retry after a successful complete finishes the **next** subject, so inspect \`GET .../resume\` first.
     `,
   })
   @ApiParam({ name: 'attemptId', description: 'Attempt ID' })
+  @ApiBody({ type: CompleteSessionDto, required: false })
   @ApiResponse({
     status: 200,
     description:
@@ -304,6 +312,7 @@ Locks the current subject (answers kept, not scored yet). The student cannot go 
   async completeSession(
     @Param('attemptId') attemptId: string,
     @GetUser() user: UserResponseDto,
+    @Body() completeSessionDto?: CompleteSessionDto,
   ): Promise<{
     message: string;
     data: CompleteSessionResponseDto;
@@ -311,6 +320,7 @@ Locks the current subject (answers kept, not scored yet). The student cannot go 
     const result = await this.mockTestAttemptsService.completeSession(
       attemptId,
       user.id,
+      completeSessionDto,
     );
 
     return {
@@ -378,12 +388,18 @@ Keys/explanations are included only when \`showResultsImmediately\` is true.
   }
 
   @Get(':attemptId/resume')
+  @Header('Cache-Control', 'no-store, private')
+  @Header('Pragma', 'no-cache')
   @ApiOperation({
     summary: 'Resume an in-progress or paused attempt',
     description: `
 Use for page reload, reconnect, returning from pause, or when the catalog \`userAttemptAction\` is \`RESUME\`.
 
 **Not a read-only GET.** If the attempt is \`PAUSED\`, this call **unpauses** it and restarts the running clock (\`startedAt = now\`). Accumulated \`timeConsumed\` is kept.
+
+Safety measures while this stays a GET: the unpause is atomic and idempotent (a replayed or concurrent call neither resets the clock nor logs a second RESUME), browser prefetch/prerender requests are refused, and the response is \`Cache-Control: no-store\`. Auth is Bearer-header only, so a cross-site request cannot carry credentials.
+
+> **TODO (with the next mobile build):** move the unpause to \`POST /mock-test-attempts/{id}/resume\` and make this GET read-only. It cannot change now because shipped web tabs and mobile builds rely on GET unpausing.
 
 Response matches start, plus \`selectedOption\` on answered questions and \`timeElapsed\` / \`timeRemaining\` (session timer if session-wise). Questions are in locked paper order with \`sessionOrder\` / \`sessions[].questionIds\` when session-wise.
 
@@ -408,10 +424,22 @@ Response matches start, plus \`selectedOption\` on answered questions and \`time
   async resumeAttempt(
     @Param('attemptId') attemptId: string,
     @GetUser() user: UserResponseDto,
+    @Headers() headers: Record<string, string | undefined> = {},
   ): Promise<{
     message: string;
     data: ResumeAttemptResponseDto;
   }> {
+    // This GET changes state, so a speculative browser/proxy fetch must never run it.
+    const purpose = (
+      headers['sec-purpose'] ??
+      headers['purpose'] ??
+      headers['x-moz'] ??
+      ''
+    ).toLowerCase();
+    if (purpose.includes('prefetch') || purpose.includes('prerender')) {
+      throw new ForbiddenException('Prefetch requests are not allowed here');
+    }
+
     const attempt = await this.mockTestAttemptsService.resumeAttempt(
       attemptId,
       user.id,

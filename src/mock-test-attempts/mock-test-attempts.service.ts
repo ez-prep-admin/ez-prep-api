@@ -25,6 +25,7 @@ import { UpdateAnswerDto } from './dto/update-answer.dto';
 import { SubmitAttemptDto } from './dto/submit-attempt.dto';
 import { SubmitAttemptResponseDto } from './dto/submit-attempt-response.dto';
 import { CompleteSessionResponseDto } from './dto/complete-session-response.dto';
+import { CompleteSessionDto } from './dto/complete-session.dto';
 import { AttemptDetailResponseDto } from './dto/attempt-detail-response.dto';
 import { ResumeAttemptResponseDto } from './dto/resume-attempt-response.dto';
 import { PauseAttemptResponseDto } from './dto/pause-attempt-response.dto';
@@ -36,6 +37,20 @@ import { AnalyticsService } from '../analytics/analytics.service';
 import { mapPerformanceBands } from '../exams/performance-bands';
 import { AccessControlService } from '../access/access-control.service';
 import { AccessDecisionReason } from '../common/enums/access-decision-reason.enum';
+import {
+  TimeoutVerdict,
+  getAllowedSeconds,
+  getElapsedSeconds,
+  getTimeoutVerdict,
+  getTimingSession,
+} from './attempt-timing';
+
+/** Machine-readable codes sent in `details.code`; error messages are unchanged. */
+export const ATTEMPT_ERROR_CODES = {
+  TIME_EXPIRED: 'ATTEMPT_TIME_EXPIRED',
+  EXPIRED: 'ATTEMPT_EXPIRED',
+  NOT_RESUMABLE: 'ATTEMPT_NOT_RESUMABLE',
+} as const;
 
 @Injectable()
 export class MockTestAttemptsService {
@@ -72,18 +87,11 @@ export class MockTestAttemptsService {
   private getCurrentSession(
     attempt: MockTestAttemptDocument,
   ): AttemptSession | null {
-    if (!attempt.isSessionWise || !attempt.sessions?.length) {
-      return null;
-    }
-    return attempt.sessions[attempt.currentSessionIndex] || null;
+    return getTimingSession<AttemptSession>(attempt);
   }
 
   private getAllowedTimeSeconds(attempt: MockTestAttemptDocument): number {
-    const session = this.getCurrentSession(attempt);
-    if (session) {
-      return session.durationInMinutes * 60;
-    }
-    return attempt.durationInMinutes * 60;
+    return getAllowedSeconds(attempt);
   }
 
   private getMarksForQuestion(
@@ -175,43 +183,12 @@ export class MockTestAttemptsService {
   }
 
   /**
-   * Helper: Calculate total time elapsed for an attempt
+   * Helper: Seconds consumed on the running timer of an attempt.
    * Accounts for accumulated timeConsumed from previous pause/resume cycles.
    * Session-wise papers use the current session timer only.
    */
   private calculateTimeElapsed(attempt: MockTestAttemptDocument): number {
-    const session = this.getCurrentSession(attempt);
-    if (session) {
-      if (
-        attempt.status === 'PAUSED' ||
-        session.status === 'PAUSED' ||
-        session.status === 'SUBMITTED' ||
-        session.status === 'EXPIRED' ||
-        session.status === 'LOCKED'
-      ) {
-        return session.timeConsumed || 0;
-      }
-      const started = session.startedAt || attempt.startedAt;
-      const currentSessionTime = Math.floor(
-        (Date.now() - started.getTime()) / 1000,
-      );
-      return (session.timeConsumed || 0) + currentSessionTime;
-    }
-
-    // Once paused or closed the timer is frozen at the persisted value
-    if (
-      attempt.status === 'PAUSED' ||
-      attempt.status === 'SUBMITTED' ||
-      attempt.status === 'EXPIRED'
-    ) {
-      return attempt.timeConsumed || 0;
-    }
-
-    // For IN_PROGRESS: accumulated time + current session time
-    const currentSessionTime = Math.floor(
-      (Date.now() - attempt.startedAt.getTime()) / 1000,
-    );
-    return (attempt.timeConsumed || 0) + currentSessionTime;
+    return getElapsedSeconds(attempt);
   }
 
   /**
@@ -295,9 +272,8 @@ export class MockTestAttemptsService {
   }
 
   /**
-   * Helper: Auto-expire and evaluate an attempt if time limit exceeded
-   * @param attempt - The attempt document
-   * @returns true if attempt was auto-expired, false otherwise
+   * Helper: Compute the score of an attempt in place (isCorrect / marksAwarded
+   * per question) and return the total. Does not change status or save.
    */
   private async scoreAttempt(
     attempt: MockTestAttemptDocument,
@@ -341,19 +317,60 @@ export class MockTestAttemptsService {
     return totalScore;
   }
 
+  /**
+   * Save the attempt only if it is still in the state this request read.
+   * The extra conditions are merged into the update filter, so a concurrent
+   * request that already moved the attempt on (pause, resume, submit, complete)
+   * is never overwritten. Returns false when the state had changed.
+   */
+  private async saveIfUnchanged(
+    attempt: MockTestAttemptDocument,
+    where: Record<string, unknown>,
+  ): Promise<boolean> {
+    (attempt as unknown as { $where?: Record<string, unknown> }).$where = where;
+    try {
+      await attempt.save();
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'DocumentNotFoundError') {
+        return false;
+      }
+      throw error;
+    } finally {
+      (attempt as unknown as { $where?: unknown }).$where = undefined;
+    }
+  }
+
+  /**
+   * Update-filter that pins the state a request read: its status and, for
+   * session-wise papers only, the section it was working on.
+   */
+  private stateGuard(
+    attempt: MockTestAttemptDocument,
+    status: string,
+  ): Record<string, unknown> {
+    return attempt.isSessionWise
+      ? { status, currentSessionIndex: attempt.currentSessionIndex }
+      : { status };
+  }
+
+  /**
+   * Helper: Auto-expire and evaluate an attempt whose time limit has passed.
+   * Only IN_PROGRESS attempts can expire. A non-last session-wise section is
+   * closed but the attempt stays IN_PROGRESS for the client to complete.
+   * @returns true if the whole attempt was expired, false otherwise
+   */
   private async autoExpireIfNeeded(
     attempt: MockTestAttemptDocument,
   ): Promise<boolean> {
-    if (attempt.status !== 'IN_PROGRESS') {
-      return false; // Already completed or paused
+    const verdict: TimeoutVerdict = getTimeoutVerdict(attempt);
+    if (verdict === 'NONE') {
+      return false; // Closed, paused, or still within time
     }
 
     const timeElapsed = this.calculateTimeElapsed(attempt);
     const allowedTime = this.getAllowedTimeSeconds(attempt);
-
-    if (timeElapsed <= allowedTime) {
-      return false; // Still within time limit
-    }
+    const guard = this.stateGuard(attempt, 'IN_PROGRESS');
 
     const session = this.getCurrentSession(attempt);
     if (session && session.status === 'IN_PROGRESS') {
@@ -362,13 +379,11 @@ export class MockTestAttemptsService {
       session.submittedAt = new Date();
       this.persistTotalTimeConsumed(attempt, allowedTime);
 
-      const isLast =
-        attempt.currentSessionIndex >= (attempt.sessions?.length || 1) - 1;
-      if (!isLast) {
+      if (verdict === 'SECTION') {
         this.logger.warn(
           `Session ${attempt.currentSessionIndex} expired on attempt ${attempt.id}`,
         );
-        await attempt.save();
+        await this.saveIfUnchanged(attempt, guard);
         return false;
       }
     }
@@ -381,7 +396,11 @@ export class MockTestAttemptsService {
     this.persistTotalTimeConsumed(attempt, timeElapsed);
     attempt.status = 'EXPIRED';
     attempt.submittedAt = new Date();
-    await attempt.save();
+    const saved = await this.saveIfUnchanged(attempt, guard);
+    if (!saved) {
+      // Another request (e.g. a last-second submit) closed it first.
+      return false;
+    }
     await this.refreshAnalytics(attempt.user.toString());
 
     return true;
@@ -442,7 +461,24 @@ export class MockTestAttemptsService {
       });
     }
 
-    // Step 3: Check if retakes are allowed
+    // Step 3: Settle a timed-out IN_PROGRESS attempt first, so an abandoned
+    // attempt that has already run out of time neither blocks a retake nor
+    // counts as an active attempt.
+    const inProgressAttempt = await this.attemptModel
+      .findOne({
+        user: new Types.ObjectId(userId),
+        mockTest: new Types.ObjectId(mockTestId),
+        status: 'IN_PROGRESS',
+      })
+      .exec();
+
+    let activeInProgress = false;
+    if (inProgressAttempt) {
+      const wasExpired = await this.autoExpireIfNeeded(inProgressAttempt);
+      activeInProgress = !wasExpired;
+    }
+
+    // Step 4: Check if retakes are allowed
     if (!test.allowRetake) {
       const existingAttempt = await this.attemptModel
         .findOne({
@@ -459,26 +495,11 @@ export class MockTestAttemptsService {
       }
     }
 
-    // Step 4: Check for existing IN_PROGRESS attempt and auto-expire if needed
-    const inProgressAttempt = await this.attemptModel
-      .findOne({
-        user: new Types.ObjectId(userId),
-        mockTest: new Types.ObjectId(mockTestId),
-        status: 'IN_PROGRESS',
-      })
-      .exec();
-
-    if (inProgressAttempt) {
-      // Auto-expire if time exceeded
-      const wasExpired = await this.autoExpireIfNeeded(inProgressAttempt);
-
-      if (!wasExpired) {
-        // Still active - block new attempt
-        throw new ConflictException(
-          'You already have an in-progress attempt for this test. Please complete or submit it first.',
-        );
-      }
-      // If expired, allow starting new attempt
+    // Still active (within time): block a second attempt
+    if (activeInProgress) {
+      throw new ConflictException(
+        'You already have an in-progress attempt for this test. Please complete or submit it first.',
+      );
     }
 
     // Step 5: Create the attempt with frozen configuration
@@ -625,8 +646,6 @@ export class MockTestAttemptsService {
     attemptId: string,
     userId: string,
   ): Promise<PauseAttemptResponseDto> {
-    const GRACE_PERIOD_SECONDS = 10; // Allow 10 seconds grace period
-
     // Step 1: Validate attempt ID
     if (!Types.ObjectId.isValid(attemptId)) {
       throw new BadRequestException('Invalid attempt ID format');
@@ -654,24 +673,26 @@ export class MockTestAttemptsService {
     }
 
     // Step 4: Freeze the running timer at the time actually consumed.
-    // The grace period only makes the expiry check lenient for network delays;
-    // it must not be added to the stored time or every pause would inflate it.
     const session = this.getCurrentSession(attempt);
     const timeElapsed = this.calculateTimeElapsed(attempt);
     const allowedTime = this.getAllowedTimeSeconds(attempt);
     const timerConsumed = Math.min(timeElapsed, allowedTime);
     const timeRemaining = Math.max(0, allowedTime - timeElapsed);
 
-    // Step 5: Check if time has already expired
-    if (timeElapsed + GRACE_PERIOD_SECONDS >= allowedTime) {
-      throw new BadRequestException(
-        'Cannot pause: Test time has already expired. Please submit the test.',
-      );
+    // Step 5: Pausing is allowed while any time is left. Once the timer has run
+    // out the client must submit / complete the section instead.
+    if (timeElapsed >= allowedTime) {
+      throw new BadRequestException({
+        message:
+          'Cannot pause: Test time has already expired. Please submit the test.',
+        details: { code: ATTEMPT_ERROR_CODES.TIME_EXPIRED },
+      });
     }
 
     // Step 6: Update attempt with paused state
+    const pausedAt = new Date();
     attempt.status = 'PAUSED';
-    attempt.pausedAt = new Date();
+    attempt.pausedAt = pausedAt;
     if (session) {
       session.status = 'PAUSED';
       session.timeConsumed = timerConsumed;
@@ -686,11 +707,23 @@ export class MockTestAttemptsService {
     // Add pause event to history
     attempt.pauseResumeHistory.push({
       action: 'PAUSE',
-      timestamp: new Date(),
+      timestamp: pausedAt,
       timeConsumedAtPause: totalTimeConsumed,
     });
 
-    await attempt.save();
+    const paused = await this.saveIfUnchanged(
+      attempt,
+      this.stateGuard(attempt, 'IN_PROGRESS'),
+    );
+    if (!paused) {
+      // Lost a race with another pause / submit / section change.
+      const latest = await this.attemptModel
+        .findOne({ _id: attemptId, user: new Types.ObjectId(userId) })
+        .exec();
+      throw new BadRequestException(
+        `Cannot pause attempt with status "${latest?.status ?? attempt.status}". Only IN_PROGRESS attempts can be paused.`,
+      );
+    }
 
     this.logger.log(
       `Attempt ${attemptId} paused by user ${userId}. Time consumed: ${totalTimeConsumed}s, Remaining: ${timeRemaining}s`,
@@ -899,9 +932,7 @@ export class MockTestAttemptsService {
       response.correctAnswers = correctCount;
       response.incorrectAnswers = incorrectCount;
       response.unansweredQuestions = unansweredCount;
-      response.isPassed = attempt.passingScore
-        ? attempt.score >= attempt.passingScore
-        : false;
+      response.isPassed = this.hasPassed(attempt, attempt.score);
     }
 
     return response;
@@ -924,19 +955,22 @@ export class MockTestAttemptsService {
     }
 
     // Step 2: Fetch attempt with populated exam, subject, and topic
-    const attempt = await this.attemptModel
-      .findOne({
-        _id: attemptId,
-        user: new Types.ObjectId(userId),
-      })
-      .populate(
-        'exam',
-        '_id name description hasMultiLingualSupport performanceBands',
-      )
-      .populate('subject', '_id name description')
-      .populate('topic', '_id name')
-      .populate('mockTest', 'paperType')
-      .exec();
+    const loadAttempt = () =>
+      this.attemptModel
+        .findOne({
+          _id: attemptId,
+          user: new Types.ObjectId(userId),
+        })
+        .populate(
+          'exam',
+          '_id name description hasMultiLingualSupport performanceBands',
+        )
+        .populate('subject', '_id name description')
+        .populate('topic', '_id name')
+        .populate('mockTest', 'paperType')
+        .exec();
+
+    let attempt = await loadAttempt();
 
     if (!attempt) {
       throw new NotFoundException(
@@ -948,39 +982,76 @@ export class MockTestAttemptsService {
     const wasExpired = await this.autoExpireIfNeeded(attempt);
 
     if (wasExpired) {
-      throw new BadRequestException(
-        'This attempt has expired due to time limit. Use GET /:id endpoint to view results.',
-      );
+      throw new BadRequestException({
+        message:
+          'This attempt has expired due to time limit. Use GET /:id endpoint to view results.',
+        details: { code: ATTEMPT_ERROR_CODES.EXPIRED },
+      });
     }
 
     // Step 4: Only allow resuming IN_PROGRESS or PAUSED attempts
     if (attempt.status !== 'IN_PROGRESS' && attempt.status !== 'PAUSED') {
-      throw new BadRequestException(
-        `Cannot resume attempt with status "${attempt.status}". Use GET /:id endpoint to view results.`,
-      );
+      throw new BadRequestException({
+        message: `Cannot resume attempt with status "${attempt.status}". Use GET /:id endpoint to view results.`,
+        details: {
+          code:
+            attempt.status === 'EXPIRED'
+              ? ATTEMPT_ERROR_CODES.EXPIRED
+              : ATTEMPT_ERROR_CODES.NOT_RESUMABLE,
+        },
+      });
     }
 
-    // Step 4.5: If resuming from PAUSED, update status and startedAt
+    // Step 4.5: If resuming from PAUSED, unpause. The write is conditional on
+    // the attempt still being PAUSED, so a replayed or concurrent request
+    // cannot reset the clock or log a second RESUME event.
     if (attempt.status === 'PAUSED') {
+      const resumedAt = new Date();
       attempt.status = 'IN_PROGRESS';
-      attempt.startedAt = new Date(); // Reset startedAt for new session
+      attempt.startedAt = resumedAt; // Reset startedAt for new session
       const pausedSession = this.getCurrentSession(attempt);
       if (pausedSession) {
         pausedSession.status = 'IN_PROGRESS';
-        pausedSession.startedAt = attempt.startedAt;
+        pausedSession.startedAt = resumedAt;
       }
 
       // Add resume event to history
       attempt.pauseResumeHistory.push({
         action: 'RESUME',
-        timestamp: new Date(),
+        timestamp: resumedAt,
       });
 
-      await attempt.save();
+      const unpaused = await this.saveIfUnchanged(attempt, {
+        status: 'PAUSED',
+      });
 
-      this.logger.log(
-        `Attempt ${attemptId} resumed by user ${userId}. Time consumed: ${attempt.timeConsumed}s`,
-      );
+      if (unpaused) {
+        // Audit trail for the one state change behind a GET
+        this.logger.log(
+          `Attempt ${attemptId} resumed by user ${userId}. Time consumed: ${attempt.timeConsumed}s`,
+        );
+      } else {
+        // Another request already changed it (typically a concurrent resume).
+        // Serve the current state instead of overwriting it.
+        const latest = await loadAttempt();
+        if (!latest) {
+          throw new NotFoundException(
+            `Attempt with ID "${attemptId}" not found or you don't have access to it`,
+          );
+        }
+        if (latest.status !== 'IN_PROGRESS' && latest.status !== 'PAUSED') {
+          throw new BadRequestException({
+            message: `Cannot resume attempt with status "${latest.status}". Use GET /:id endpoint to view results.`,
+            details: {
+              code:
+                latest.status === 'EXPIRED'
+                  ? ATTEMPT_ERROR_CODES.EXPIRED
+                  : ATTEMPT_ERROR_CODES.NOT_RESUMABLE,
+            },
+          });
+        }
+        attempt = latest;
+      }
     }
 
     const orderedQuestions = await this.loadLockedQuestionRows(
@@ -1066,13 +1137,52 @@ export class MockTestAttemptsService {
   }
 
   /**
-   * Get all attempts for a user
-   * @param userId - User ID
-   * @returns User's attempts with populated exam, subject, and topic
+   * Settle every timed-out IN_PROGRESS attempt of a user (optionally for one
+   * paper) before listing. A small indexed query finds candidates from timing
+   * fields only; the full document (questions, scoring) is loaded just for the
+   * few that actually timed out.
    */
-  async findUserAttempts(userId: string): Promise<UserAttemptSummaryDto[]> {
+  private async expireTimedOutAttempts(
+    userId: string,
+    mockTestId?: string,
+  ): Promise<void> {
+    const candidates = await this.attemptModel
+      .find({
+        user: new Types.ObjectId(userId),
+        status: 'IN_PROGRESS',
+        ...(mockTestId ? { mockTest: new Types.ObjectId(mockTestId) } : {}),
+      })
+      .select(
+        'status startedAt timeConsumed durationInMinutes isSessionWise ' +
+          'currentSessionIndex sessions.status sessions.durationInMinutes ' +
+          'sessions.startedAt sessions.timeConsumed',
+      )
+      .lean()
+      .exec();
+
+    const timedOutIds = (candidates || [])
+      .filter(candidate => getTimeoutVerdict(candidate) !== 'NONE')
+      .map(candidate => candidate._id);
+    if (!timedOutIds.length) {
+      return;
+    }
+
+    const CONCURRENCY = 5;
+    for (let i = 0; i < timedOutIds.length; i += CONCURRENCY) {
+      const docs = await this.attemptModel
+        .find({ _id: { $in: timedOutIds.slice(i, i + CONCURRENCY) } })
+        .exec();
+      await Promise.all(docs.map(doc => this.autoExpireIfNeeded(doc)));
+    }
+  }
+
+  /** Summary rows for the attempts list (questions are never loaded here). */
+  private async findAttemptSummaries(
+    filter: Record<string, unknown>,
+  ): Promise<UserAttemptSummaryDto[]> {
     const attempts = await this.attemptModel
-      .find({ user: new Types.ObjectId(userId) })
+      .find(filter)
+      .select('-questions -sessions -pauseResumeHistory')
       .populate(
         'mockTest',
         'title totalQuestions durationInMinutes marksPerQuestion',
@@ -1081,12 +1191,8 @@ export class MockTestAttemptsService {
       .populate('subject', 'name description')
       .populate('topic', 'name description')
       .sort({ createdAt: -1 })
+      .lean()
       .exec();
-
-    // Auto-expire any abandoned IN_PROGRESS attempts
-    for (const attempt of attempts) {
-      await this.autoExpireIfNeeded(attempt);
-    }
 
     return attempts.map(attempt => {
       const testDoc = attempt.mockTest as unknown as PopulatedDocument & {
@@ -1113,11 +1219,12 @@ export class MockTestAttemptsService {
         | undefined;
 
       return {
-        attemptId: attempt.id || attempt._id?.toString() || '',
+        attemptId:
+          (attempt as { id?: string }).id || attempt._id?.toString() || '',
         mockTestId:
           attempt.mockTest?._id?.toString() ||
           (typeof attempt.mockTest === 'string' ? attempt.mockTest : ''),
-        mockTestTitle: testDoc.title || 'Unknown Test',
+        mockTestTitle: testDoc?.title || 'Unknown Test',
         exam: {
           id: (examDoc?._id as Types.ObjectId)?.toString() || '',
           name: examDoc?.name || '',
@@ -1138,11 +1245,22 @@ export class MockTestAttemptsService {
         status: attempt.status,
         score: attempt.score,
         totalMarks:
-          (testDoc.totalQuestions || 0) * (testDoc.marksPerQuestion || 0),
+          (testDoc?.totalQuestions || 0) * (testDoc?.marksPerQuestion || 0),
         startedAt: attempt.startedAt,
         submittedAt: attempt.submittedAt,
       };
     });
+  }
+
+  /**
+   * Get all attempts for a user
+   * @param userId - User ID
+   * @returns User's attempts with populated exam, subject, and topic
+   */
+  async findUserAttempts(userId: string): Promise<UserAttemptSummaryDto[]> {
+    // Auto-expire any abandoned IN_PROGRESS attempts
+    await this.expireTimedOutAttempts(userId);
+    return this.findAttemptSummaries({ user: new Types.ObjectId(userId) });
   }
 
   /**
@@ -1159,80 +1277,11 @@ export class MockTestAttemptsService {
       throw new BadRequestException('Invalid mock test ID format');
     }
 
-    const attempts = await this.attemptModel
-      .find({
-        user: new Types.ObjectId(userId),
-        mockTest: new Types.ObjectId(mockTestId),
-      })
-      .populate(
-        'mockTest',
-        'title totalQuestions durationInMinutes marksPerQuestion',
-      )
-      .populate('exam', 'name description hasMultiLingualSupport')
-      .populate('subject', 'name description')
-      .populate('topic', 'name description')
-      .sort({ createdAt: -1 })
-      .exec();
-
     // Auto-expire any abandoned IN_PROGRESS attempts
-    for (const attempt of attempts) {
-      await this.autoExpireIfNeeded(attempt);
-    }
-
-    return attempts.map(attempt => {
-      const testDoc = attempt.mockTest as unknown as PopulatedDocument & {
-        title?: string;
-        totalQuestions?: number;
-        marksPerQuestion?: number;
-      };
-
-      const examDoc = attempt.exam as unknown as PopulatedDocument & {
-        name?: string;
-        description?: string;
-      };
-
-      const subjectDoc = attempt.subject as unknown as PopulatedDocument & {
-        name?: string;
-        description?: string;
-      };
-
-      const topicDoc = attempt.topic as unknown as
-        | (PopulatedDocument & {
-            name?: string;
-            description?: string;
-          })
-        | undefined;
-
-      return {
-        attemptId: attempt.id || attempt._id?.toString() || '',
-        mockTestId:
-          attempt.mockTest?._id?.toString() ||
-          (typeof attempt.mockTest === 'string' ? attempt.mockTest : ''),
-        mockTestTitle: testDoc.title || 'Unknown Test',
-        exam: {
-          id: (examDoc?._id as Types.ObjectId)?.toString() || '',
-          name: examDoc?.name || '',
-          description: examDoc?.description,
-        },
-        subject: {
-          id: (subjectDoc?._id as Types.ObjectId)?.toString() || '',
-          name: subjectDoc?.name || '',
-          description: subjectDoc?.description,
-        },
-        topic: topicDoc
-          ? {
-              id: (topicDoc._id as Types.ObjectId)?.toString() || '',
-              name: topicDoc.name || '',
-              description: topicDoc.description,
-            }
-          : undefined,
-        status: attempt.status,
-        score: attempt.score,
-        totalMarks:
-          (testDoc.totalQuestions || 0) * (testDoc.marksPerQuestion || 0),
-        startedAt: attempt.startedAt,
-        submittedAt: attempt.submittedAt,
-      };
+    await this.expireTimedOutAttempts(userId, mockTestId);
+    return this.findAttemptSummaries({
+      user: new Types.ObjectId(userId),
+      mockTest: new Types.ObjectId(mockTestId),
     });
   }
 
@@ -1394,7 +1443,25 @@ export class MockTestAttemptsService {
       );
     }
 
-    // Step 4: Server-side timer check (using helper for accurate time calculation)
+    return this.finalizeAttempt(attempt, userId, submitAttemptDto);
+  }
+
+  /**
+   * Score and close an attempt. Shared by submit and by completing the last
+   * session, so both paths save once and the status is written only at the end.
+   * The save is conditional on the attempt still being in the state it was read
+   * in, so two racing closes cannot both score it.
+   */
+  private async finalizeAttempt(
+    attempt: MockTestAttemptDocument,
+    userId: string,
+    submitAttemptDto?: SubmitAttemptDto,
+  ): Promise<SubmitAttemptResponseDto> {
+    const attemptId = attempt.id as string;
+    const expectedStatus = attempt.status;
+    const currentSession = this.getCurrentSession(attempt);
+
+    // Server-side timer check (using helper for accurate time calculation)
     const timeElapsed = this.calculateTimeElapsed(attempt);
     const allowedTime = this.getAllowedTimeSeconds(attempt);
     const GRACE_PERIOD_SECONDS = 10; // Allow 10 seconds for network delays
@@ -1405,12 +1472,7 @@ export class MockTestAttemptsService {
     const exceededBySeconds = timeElapsed - allowedTime;
     const isWithinGracePeriod = exceededBySeconds <= GRACE_PERIOD_SECONDS;
 
-    // If expired, mark as EXPIRED but continue to evaluate
-    if (isExpired) {
-      attempt.status = 'EXPIRED';
-    }
-
-    // Step 5: Optional - Update answers from request (protects against last-second internet loss)
+    // Optional - Update answers from request (protects against last-second internet loss)
     // Only accept answers if within time OR within grace period after expiry
     const shouldAcceptAnswers =
       !isExpired || (isExpired && isWithinGracePeriod);
@@ -1471,7 +1533,7 @@ export class MockTestAttemptsService {
       }
     }
 
-    // Step 6: Fetch all questions with correct answers and explanations
+    // Fetch all questions with correct answers and explanations
     const questionIds = attempt.questions.map(q => q.question);
     const questions = await this.questionModel
       .find({ _id: { $in: questionIds } })
@@ -1481,7 +1543,7 @@ export class MockTestAttemptsService {
     // Create a map for quick lookup
     const questionMap = new Map(questions.map(q => [q._id.toString(), q]));
 
-    // Step 7: Evaluate each question
+    // Evaluate each question
     let totalScore = 0;
     let correctCount = 0;
     let incorrectCount = 0;
@@ -1523,7 +1585,7 @@ export class MockTestAttemptsService {
       }
     }
 
-    // Step 8: Update attempt with final results
+    // Update attempt with final results
     const submittedAt = new Date();
     if (currentSession) {
       currentSession.status = isExpired ? 'EXPIRED' : 'SUBMITTED';
@@ -1540,14 +1602,23 @@ export class MockTestAttemptsService {
     attempt.status = isExpired ? 'EXPIRED' : 'SUBMITTED';
     attempt.submittedAt = submittedAt;
 
-    await attempt.save();
+    const closed = await this.saveIfUnchanged(
+      attempt,
+      this.stateGuard(attempt, expectedStatus),
+    );
+    if (!closed) {
+      const latest = await this.attemptModel
+        .findOne({ _id: attemptId, user: attempt.user })
+        .exec();
+      throw new BadRequestException(
+        `Cannot submit attempt with status "${latest?.status ?? 'UNKNOWN'}". Only IN_PROGRESS attempts can be submitted.`,
+      );
+    }
     await this.refreshAnalytics(userId);
 
-    // Step 9: Prepare response
+    // Prepare response
     const totalPossibleScore = this.getTotalPossibleScore(attempt);
-    const passed = attempt.passingScore
-      ? totalScore >= attempt.passingScore
-      : false;
+    const passed = this.hasPassed(attempt, totalScore);
 
     const response: SubmitAttemptResponseDto = {
       attemptId: attempt.id,
@@ -1562,7 +1633,7 @@ export class MockTestAttemptsService {
       timeTaken: totalTimeConsumed,
     };
 
-    // Step 10: Include detailed results if showResultsImmediately is true
+    // Include detailed results if showResultsImmediately is true
     if (attempt.showResultsImmediately) {
       response.questionResults = await Promise.all(
         attempt.questions.map(async aq => {
@@ -1587,13 +1658,28 @@ export class MockTestAttemptsService {
     return response;
   }
 
+  /** A paper with no passing score is never "passed"; a passing score of 0 is honoured. */
+  private hasPassed(
+    attempt: { passingScore?: number | null },
+    score: number,
+  ): boolean {
+    return attempt.passingScore != null ? score >= attempt.passingScore : false;
+  }
+
   /**
    * Complete the current session on a session-wise full mock.
    * Opens the next session, or submits the paper when this was the last session.
+   *
+   * - Works from IN_PROGRESS or PAUSED; a paused section is closed from its
+   *   frozen time and the clock is not restarted.
+   * - `sessionIndex` (optional) names the section the client believes it is
+   *   finishing. If the attempt has already moved on, nothing advances and the
+   *   current state is returned, so a retried request can never skip a section.
    */
   async completeSession(
     attemptId: string,
     userId: string,
+    completeDto?: CompleteSessionDto,
   ): Promise<CompleteSessionResponseDto> {
     if (!Types.ObjectId.isValid(attemptId)) {
       throw new BadRequestException('Invalid attempt ID format');
@@ -1618,12 +1704,6 @@ export class MockTestAttemptsService {
       );
     }
 
-    if (attempt.status === 'PAUSED') {
-      throw new BadRequestException(
-        'Resume the attempt before completing a session.',
-      );
-    }
-
     if (attempt.status === 'SUBMITTED' || attempt.status === 'EXPIRED') {
       throw new BadRequestException(
         `Cannot complete a session on an attempt with status "${attempt.status}".`,
@@ -1639,6 +1719,15 @@ export class MockTestAttemptsService {
       throw new BadRequestException('This session is locked');
     }
 
+    if (
+      completeDto?.sessionIndex != null &&
+      completeDto.sessionIndex !== attempt.currentSessionIndex
+    ) {
+      return this.currentSectionState(attemptId, userId);
+    }
+
+    const expectedIndex = attempt.currentSessionIndex;
+    const expectedStatus = attempt.status;
     const timeElapsed = this.calculateTimeElapsed(attempt);
     const allowedTime = this.getAllowedTimeSeconds(attempt);
     const isExpired = timeElapsed > allowedTime;
@@ -1653,16 +1742,11 @@ export class MockTestAttemptsService {
     const isLast = attempt.currentSessionIndex >= attempt.sessions.length - 1;
 
     if (isLast) {
-      await attempt.save();
-      const results = await this.submitAttempt(attemptId, userId);
-      const fresh = await this.attemptModel.findById(attemptId).exec();
+      const results = await this.finalizeAttempt(attempt, userId);
       return {
         paperCompleted: true,
-        sessions: (fresh?.sessions || attempt.sessions).map(s =>
-          this.mapSessionDto(s),
-        ),
-        currentSessionIndex:
-          fresh?.currentSessionIndex ?? attempt.currentSessionIndex,
+        sessions: (attempt.sessions || []).map(s => this.mapSessionDto(s)),
+        currentSessionIndex: attempt.currentSessionIndex,
         results,
       };
     }
@@ -1674,7 +1758,15 @@ export class MockTestAttemptsService {
     next.timeConsumed = 0;
     attempt.status = 'IN_PROGRESS';
     attempt.startedAt = next.startedAt;
-    await attempt.save();
+
+    const advanced = await this.saveIfUnchanged(attempt, {
+      status: expectedStatus,
+      currentSessionIndex: expectedIndex,
+    });
+    if (!advanced) {
+      // A concurrent request already completed this section.
+      return this.currentSectionState(attemptId, userId);
+    }
 
     const nextSession = await this.resumeAttempt(attemptId, userId);
 
@@ -1682,6 +1774,25 @@ export class MockTestAttemptsService {
       paperCompleted: false,
       sessions: (attempt.sessions || []).map(s => this.mapSessionDto(s)),
       currentSessionIndex: attempt.currentSessionIndex,
+      nextSession,
+    };
+  }
+
+  /** The current section as seen by the client, without advancing anything. */
+  private async currentSectionState(
+    attemptId: string,
+    userId: string,
+  ): Promise<CompleteSessionResponseDto> {
+    const nextSession = await this.resumeAttempt(attemptId, userId);
+    const sessions =
+      nextSession.mockTestData.sessions ?? nextSession.sessions ?? [];
+    return {
+      paperCompleted: false,
+      sessions,
+      currentSessionIndex:
+        nextSession.mockTestData.currentSessionIndex ??
+        nextSession.currentSessionIndex ??
+        0,
       nextSession,
     };
   }

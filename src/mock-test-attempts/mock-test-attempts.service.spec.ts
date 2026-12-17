@@ -1236,20 +1236,7 @@ describe('MockTestAttemptsService', () => {
       ).rejects.toThrow(/not session-wise/);
     });
 
-    it('should reject paused, finished, locked sessions', async () => {
-      attemptModel.findOne.mockReturnValue(
-        chainable(
-          makeAttempt({
-            isSessionWise: true,
-            status: 'PAUSED',
-            sessions: [{ status: 'PAUSED', durationInMinutes: 10 }],
-          }),
-        ),
-      );
-      await expect(
-        service.completeSession(ATTEMPT_ID, USER_ID),
-      ).rejects.toThrow(/Resume/);
-
+    it('should reject finished and locked sessions', async () => {
       attemptModel.findOne.mockReturnValue(
         chainable(
           makeAttempt({
@@ -1639,6 +1626,385 @@ describe('MockTestAttemptsService', () => {
       expect(attempt.timeConsumed).toBe(300);
       // The paper stays open so the student can move to the next section
       expect(attempt.status).toBe('IN_PROGRESS');
+    });
+  });
+
+  describe('lifecycle hardening', () => {
+    const secondsAgo = (secs: number) => new Date(Date.now() - secs * 1000);
+    const section = (overrides: Record<string, unknown> = {}) => ({
+      status: 'IN_PROGRESS',
+      durationInMinutes: 20,
+      startedAt: new Date(),
+      startIndex: 0,
+      endIndex: 0,
+      name: 'P',
+      order: 0,
+      subject: SUB_ID,
+      timeConsumed: 0,
+      ...overrides,
+    });
+    const docNotFound = () =>
+      Object.assign(new Error('No document found'), {
+        name: 'DocumentNotFoundError',
+      });
+
+    it('pause is allowed with only a few seconds left', async () => {
+      const attempt = makeAttempt({
+        durationInMinutes: 10,
+        startedAt: secondsAgo(595),
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+
+      const result = await service.pauseAttempt(ATTEMPT_ID, USER_ID);
+
+      expect(result.status).toBe('PAUSED');
+      expect(result.timeRemaining).toBeLessThanOrEqual(5);
+      expect(attempt.save).toHaveBeenCalled();
+    });
+
+    it('pause past the deadline carries ATTEMPT_TIME_EXPIRED and changes nothing', async () => {
+      const attempt = makeAttempt({
+        durationInMinutes: 1,
+        startedAt: secondsAgo(120),
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+
+      await expect(
+        service.pauseAttempt(ATTEMPT_ID, USER_ID),
+      ).rejects.toMatchObject({
+        response: {
+          message: expect.stringMatching(/already expired/),
+          details: { code: 'ATTEMPT_TIME_EXPIRED' },
+        },
+      });
+      expect(attempt.status).toBe('IN_PROGRESS');
+      expect(attempt.save).not.toHaveBeenCalled();
+    });
+
+    it('pause guards the write on the attempt still being IN_PROGRESS', async () => {
+      const attempt = makeAttempt();
+      attempt.save.mockImplementation(async () => {
+        expect(attempt.$where).toEqual({ status: 'IN_PROGRESS' });
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+      await service.pauseAttempt(ATTEMPT_ID, USER_ID);
+    });
+
+    it('pause that loses a race reports the real status', async () => {
+      const attempt = makeAttempt();
+      attempt.save.mockRejectedValue(docNotFound());
+      attemptModel.findOne
+        .mockReturnValueOnce(chainable(attempt))
+        .mockReturnValueOnce(chainable({ status: 'SUBMITTED' }));
+
+      await expect(service.pauseAttempt(ATTEMPT_ID, USER_ID)).rejects.toThrow(
+        /status "SUBMITTED"/,
+      );
+    });
+
+    it('resume of a closed attempt carries a machine-readable code', async () => {
+      attemptModel.findOne.mockReturnValue(
+        chainable(makeAttempt({ status: 'EXPIRED' })),
+      );
+      await expect(
+        service.resumeAttempt(ATTEMPT_ID, USER_ID),
+      ).rejects.toMatchObject({
+        response: {
+          message: expect.stringMatching(
+            /Cannot resume attempt with status "EXPIRED"/,
+          ),
+          details: { code: 'ATTEMPT_EXPIRED' },
+        },
+      });
+
+      attemptModel.findOne.mockReturnValue(
+        chainable(makeAttempt({ status: 'SUBMITTED' })),
+      );
+      await expect(
+        service.resumeAttempt(ATTEMPT_ID, USER_ID),
+      ).rejects.toMatchObject({
+        response: { details: { code: 'ATTEMPT_NOT_RESUMABLE' } },
+      });
+    });
+
+    it('resume of a timed-out attempt reports ATTEMPT_EXPIRED', async () => {
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+      attemptModel.findOne.mockReturnValue(
+        chainable(
+          makeAttempt({ startedAt: secondsAgo(3600), durationInMinutes: 1 }),
+        ),
+      );
+      await expect(
+        service.resumeAttempt(ATTEMPT_ID, USER_ID),
+      ).rejects.toMatchObject({
+        response: { details: { code: 'ATTEMPT_EXPIRED' } },
+      });
+    });
+
+    it('a replayed resume does not reset the clock or log a second RESUME', async () => {
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+      const stale = makeAttempt({
+        status: 'PAUSED',
+        timeConsumed: 40,
+        startedAt: secondsAgo(900),
+      });
+      stale.save.mockRejectedValue(docNotFound());
+      const latestStartedAt = secondsAgo(2);
+      const latest = makeAttempt({
+        status: 'IN_PROGRESS',
+        timeConsumed: 40,
+        startedAt: latestStartedAt,
+        pauseResumeHistory: [{ action: 'RESUME', timestamp: latestStartedAt }],
+      });
+      attemptModel.findOne
+        .mockReturnValueOnce(chainable(stale))
+        .mockReturnValueOnce(chainable(latest));
+
+      const result = await service.resumeAttempt(ATTEMPT_ID, USER_ID);
+
+      expect(stale.$where).toBeUndefined();
+      expect(latest.save).not.toHaveBeenCalled();
+      expect(latest.pauseResumeHistory).toHaveLength(1);
+      expect(result.timeRemaining).toBeGreaterThan(500);
+    });
+
+    it('resume guards the unpause on the attempt still being PAUSED', async () => {
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+      const attempt = makeAttempt({ status: 'PAUSED', timeConsumed: 10 });
+      attempt.save.mockImplementation(async () => {
+        expect(attempt.$where).toEqual({ status: 'PAUSED' });
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+
+      await service.resumeAttempt(ATTEMPT_ID, USER_ID);
+
+      expect(attempt.status).toBe('IN_PROGRESS');
+      expect(attempt.pauseResumeHistory).toHaveLength(1);
+    });
+
+    it('a second submit that loses the race does not score twice', async () => {
+      questionModel.find.mockReturnValue(
+        chainable([questionDoc(Q1), questionDoc(Q2)]),
+      );
+      const attempt = makeAttempt();
+      attempt.save.mockRejectedValue(docNotFound());
+      attemptModel.findOne
+        .mockReturnValueOnce(chainable(attempt))
+        .mockReturnValueOnce(chainable({ status: 'SUBMITTED' }));
+
+      await expect(service.submitAttempt(ATTEMPT_ID, USER_ID)).rejects.toThrow(
+        /status "SUBMITTED"/,
+      );
+      expect(analyticsService.invalidateDashboardCache).not.toHaveBeenCalled();
+    });
+
+    it('submit no longer flips the status before the final save', async () => {
+      questionModel.find.mockReturnValue(
+        chainable([questionDoc(Q1), questionDoc(Q2)]),
+      );
+      const attempt = makeAttempt({
+        startedAt: secondsAgo(3600),
+        durationInMinutes: 1,
+      });
+      let statusAtSave: string | undefined;
+      attempt.save.mockImplementation(async () => {
+        statusAtSave = attempt.status;
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+
+      await service.submitAttempt(ATTEMPT_ID, USER_ID);
+
+      expect(statusAtSave).toBe('EXPIRED');
+    });
+
+    it('passes with a passing score of 0 and fails without one', async () => {
+      questionModel.find.mockReturnValue(
+        chainable([questionDoc(Q1), questionDoc(Q2)]),
+      );
+      const zero = makeAttempt({ passingScore: 0 });
+      attemptModel.findOne.mockReturnValue(chainable(zero));
+      await expect(
+        service.submitAttempt(ATTEMPT_ID, USER_ID),
+      ).resolves.toMatchObject({ passed: true });
+
+      const unset = makeAttempt({ passingScore: undefined });
+      attemptModel.findOne.mockReturnValue(chainable(unset));
+      await expect(
+        service.submitAttempt(ATTEMPT_ID, USER_ID),
+      ).resolves.toMatchObject({ passed: false });
+    });
+
+    it('complete works on a paused section without restarting the clock', async () => {
+      const attempt = makeAttempt({
+        isSessionWise: true,
+        status: 'PAUSED',
+        currentSessionIndex: 0,
+        sessions: [
+          section({ status: 'PAUSED', timeConsumed: 120 }),
+          section({ status: 'LOCKED', order: 1 }),
+        ],
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+
+      const result = await service.completeSession(ATTEMPT_ID, USER_ID);
+
+      expect(result.paperCompleted).toBe(false);
+      expect(attempt.sessions[0].status).toBe('SUBMITTED');
+      expect(attempt.sessions[0].timeConsumed).toBe(120);
+      expect(attempt.currentSessionIndex).toBe(1);
+    });
+
+    it('completing the last section while paused scores the paper', async () => {
+      const attempt = makeAttempt({
+        isSessionWise: true,
+        status: 'PAUSED',
+        currentSessionIndex: 0,
+        sessions: [section({ status: 'PAUSED', timeConsumed: 90 })],
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+      questionModel.find.mockReturnValue(
+        chainable([questionDoc(Q1), questionDoc(Q2)]),
+      );
+      attempt.save.mockImplementation(async () => {
+        expect(attempt.$where).toEqual({
+          status: 'PAUSED',
+          currentSessionIndex: 0,
+        });
+      });
+
+      const result = await service.completeSession(ATTEMPT_ID, USER_ID);
+
+      expect(result.paperCompleted).toBe(true);
+      expect(attempt.status).toBe('SUBMITTED');
+      expect(attempt.save).toHaveBeenCalledTimes(1);
+    });
+
+    it('a stale sessionIndex never advances the attempt', async () => {
+      const attempt = makeAttempt({
+        isSessionWise: true,
+        currentSessionIndex: 1,
+        sessions: [
+          section({ status: 'SUBMITTED', timeConsumed: 100 }),
+          section({ status: 'IN_PROGRESS', order: 1 }),
+          section({ status: 'LOCKED', order: 2 }),
+        ],
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+
+      const result = await service.completeSession(ATTEMPT_ID, USER_ID, {
+        sessionIndex: 0,
+      });
+
+      expect(result.paperCompleted).toBe(false);
+      expect(result.currentSessionIndex).toBe(1);
+      expect(attempt.currentSessionIndex).toBe(1);
+      expect(attempt.sessions[1].status).toBe('IN_PROGRESS');
+      expect(attempt.sessions[2].status).toBe('LOCKED');
+    });
+
+    it('a matching sessionIndex advances as before', async () => {
+      const attempt = makeAttempt({
+        isSessionWise: true,
+        currentSessionIndex: 0,
+        sessions: [section(), section({ status: 'LOCKED', order: 1 })],
+      });
+      attemptModel.findOne.mockReturnValue(chainable(attempt));
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+
+      const result = await service.completeSession(ATTEMPT_ID, USER_ID, {
+        sessionIndex: 0,
+      });
+
+      expect(result.currentSessionIndex).toBe(1);
+    });
+
+    it('two racing completes advance only once', async () => {
+      const first = makeAttempt({
+        isSessionWise: true,
+        currentSessionIndex: 0,
+        sessions: [section(), section({ status: 'LOCKED', order: 1 })],
+      });
+      first.save.mockRejectedValue(docNotFound());
+      const moved = makeAttempt({
+        isSessionWise: true,
+        currentSessionIndex: 1,
+        sessions: [
+          section({ status: 'SUBMITTED' }),
+          section({ status: 'IN_PROGRESS', order: 1 }),
+        ],
+      });
+      attemptModel.findOne
+        .mockReturnValueOnce(chainable(first))
+        .mockReturnValueOnce(chainable(moved));
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+
+      const result = await service.completeSession(ATTEMPT_ID, USER_ID);
+
+      expect(result.currentSessionIndex).toBe(1);
+      expect(moved.save).not.toHaveBeenCalled();
+    });
+
+    it('start settles a timed-out attempt before the allowRetake check', async () => {
+      mockTestModel.findById.mockReturnValue(
+        chainable(makeTest({ allowRetake: false })),
+      );
+      const timedOut = makeAttempt({
+        startedAt: secondsAgo(3600),
+        durationInMinutes: 1,
+      });
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+      attemptModel.findOne
+        .mockReturnValueOnce(chainable(timedOut)) // in-progress lookup
+        .mockReturnValueOnce(chainable(null)); // retake lookup, now EXPIRED
+      attemptModel.create.mockResolvedValue(makeAttempt());
+
+      const result = await service.startAttempt(
+        { mockTestId: TEST_ID },
+        USER_ID,
+      );
+
+      expect(timedOut.status).toBe('EXPIRED');
+      expect(result.attemptId).toBe(ATTEMPT_ID);
+    });
+
+    it('lists expire only timed-out attempts and never load questions', async () => {
+      const timedOut = makeAttempt({
+        _id: new Types.ObjectId('507f1f77bcf86cd799439fff'),
+        startedAt: secondsAgo(3600),
+        durationInMinutes: 1,
+      });
+      const live = makeAttempt();
+      const candidateQuery = chainable([timedOut, live]);
+      const fullQuery = chainable([timedOut]);
+      const listQuery = chainable([]);
+      attemptModel.find
+        .mockReturnValueOnce(candidateQuery)
+        .mockReturnValueOnce(fullQuery)
+        .mockReturnValueOnce(listQuery);
+      questionModel.find.mockReturnValue(chainable([questionDoc(Q1)]));
+
+      await service.findUserAttempts(USER_ID);
+
+      expect(timedOut.status).toBe('EXPIRED');
+      expect(live.status).toBe('IN_PROGRESS');
+      expect(listQuery.select).toHaveBeenCalledWith(
+        expect.stringContaining('-questions'),
+      );
+      expect(listQuery.lean).toHaveBeenCalled();
+    });
+
+    it('lists make no expiry writes when nothing timed out', async () => {
+      const live = makeAttempt();
+      attemptModel.find
+        .mockReturnValueOnce(chainable([live]))
+        .mockReturnValueOnce(chainable([]));
+
+      await service.findUserAttempts(USER_ID);
+
+      expect(attemptModel.find).toHaveBeenCalledTimes(2);
+      expect(live.save).not.toHaveBeenCalled();
     });
   });
 });

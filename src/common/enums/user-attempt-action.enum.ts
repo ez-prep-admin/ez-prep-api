@@ -9,13 +9,15 @@ export enum UserAttemptAction {
   START = 'START',
 
   /**
-   * User has a paused or in-progress attempt for this mock test
+   * User has a paused attempt, or an in-progress attempt that still has time
+   * (a section that ran out of time on a session-wise paper still counts).
+   * An in-progress attempt whose paper has timed out is treated as completed.
    */
   RESUME = 'RESUME',
 
   /**
-   * User has completed this mock test at least once
-   * and the test allows retakes
+   * User has completed (submitted, expired or timed out) this mock test at
+   * least once. Reported regardless of `allowRetake`; POST /start enforces it.
    */
   RETAKE = 'RETAKE',
 }

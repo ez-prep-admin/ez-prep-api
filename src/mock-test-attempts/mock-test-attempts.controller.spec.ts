@@ -89,4 +89,30 @@ describe('MockTestAttemptsController', () => {
     const later = await controller.submitAttempt('a1', {}, user as any);
     expect(later.message).toContain('later');
   });
+
+  it('refuses a prefetch/prerender request before touching the attempt', async () => {
+    for (const headers of [
+      { 'sec-purpose': 'prefetch' },
+      { purpose: 'prefetch' },
+      { 'x-moz': 'prefetch' },
+      { 'sec-purpose': 'prefetch;prerender' },
+    ]) {
+      await expect(
+        controller.resumeAttempt('a1', user as any, headers),
+      ).rejects.toThrow(/Prefetch/);
+    }
+    expect(service.resumeAttempt).not.toHaveBeenCalledWith('a1', 'u1');
+  });
+
+  it('sets no-store caching on the resume route', () => {
+    const headers = Reflect.getMetadata(
+      '__headers__',
+      MockTestAttemptsController.prototype.resumeAttempt,
+    );
+    expect(headers).toEqual(
+      expect.arrayContaining([
+        { name: 'Cache-Control', value: 'no-store, private' },
+      ]),
+    );
+  });
 });
