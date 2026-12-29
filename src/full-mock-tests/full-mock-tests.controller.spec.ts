@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { FullMockTestsController } from './full-mock-tests.controller';
 import { FullMockTestsService } from './full-mock-tests.service';
+import { MockTestManagementService } from '../mock-tests/mock-test-management.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { UserRole } from '../common/enums/user-role.enum';
@@ -19,6 +20,11 @@ describe('FullMockTestsController', () => {
     listPublished: jest.fn(),
     findOnePublished: jest.fn(),
   };
+  const managementService = {
+    addDeleteFlags: jest.fn(),
+    rename: jest.fn(),
+    softDelete: jest.fn(),
+  };
   const admin = { id: 'a1', role: UserRole.ADMIN };
   const student = { id: 's1', role: UserRole.USER };
   const page = { data: [{ id: '1' }], pagination: { total: 1 } };
@@ -26,7 +32,10 @@ describe('FullMockTestsController', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [FullMockTestsController],
-      providers: [{ provide: FullMockTestsService, useValue: service }],
+      providers: [
+        { provide: FullMockTestsService, useValue: service },
+        { provide: MockTestManagementService, useValue: managementService },
+      ],
     })
       .overrideGuard(JwtAuthGuard)
       .useValue({ canActivate: () => true })

@@ -576,19 +576,8 @@ describe('SprintTestsService', () => {
     const result = await service.listPublished(undefined, 1, 10, USER_ID, true);
     expect(mockTestModel.find).toHaveBeenCalledWith({
       paperType: PaperType.SPRINT,
+      isDeleted: { $ne: true },
     });
     expect(result.data[0].userAttemptAction).toBe(UserAttemptAction.START);
-  });
-
-  it('soft-deletes only a sprint paper', async () => {
-    mockTestModel.findOneAndUpdate.mockReturnValue(
-      chainable({ _id: new Types.ObjectId(TEST_ID) }),
-    );
-    await service.removePublished(TEST_ID);
-    expect(mockTestModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: TEST_ID, paperType: PaperType.SPRINT },
-      { isDeleted: true, isActive: false },
-      { new: true },
-    );
   });
 });

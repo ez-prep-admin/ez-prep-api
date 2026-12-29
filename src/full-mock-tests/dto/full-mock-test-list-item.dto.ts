@@ -58,6 +58,12 @@ export class FullMockSubjectConfigDto {
 }
 
 export class FullMockTestListItemDto {
+  @ApiPropertyOptional({ description: 'Admin list only' })
+  canDelete?: boolean;
+
+  @ApiPropertyOptional({ description: 'Admin list only' })
+  deleteBlockedReason?: string;
+
   @ApiProperty({ example: '64f123456789abcdef123456' })
   id: string;
 

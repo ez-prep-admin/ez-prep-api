@@ -36,7 +36,6 @@ import {
 import { AccessControlService } from '../access/access-control.service';
 import { AccessDto, toAccessDto } from '../access/to-access-dto';
 import { AccessDecisionReason } from '../common/enums/access-decision-reason.enum';
-import { updatedByFields } from '../common/types/to-actor-object-id';
 import { ImageLike, ImageUrlResolver } from '../aws/s3/image-url.resolver';
 import { getTimeoutVerdict } from '../mock-test-attempts/attempt-timing';
 import { questionTagNames } from '../questions/question-tag-names';
@@ -285,86 +284,6 @@ export class MockTestsService {
     } as UserResponseDto);
   }
 
-  async updateTopicWise(
-    id: string,
-    dto: CreateTopicWiseMockTestDto,
-    userId: string,
-  ): Promise<MockTestResponseDto> {
-    const existing = await this.mockTestModel
-      .findOne({ _id: id, ...TOPIC_WISE_FILTER })
-      .exec();
-
-    if (!existing) {
-      throw new NotFoundException(`Mock test with ID "${id}" not found`);
-    }
-
-    this.assertTopic(dto.topic);
-    this.assertDifficultySum(dto);
-    const shouldResample = this.shouldResampleTopicWise(existing, dto);
-    const questionIds = shouldResample
-      ? await this.sampleQuestionIds(dto)
-      : existing.questionIds;
-
-    await this.mockTestModel
-      .findOneAndUpdate(
-        { _id: id, ...TOPIC_WISE_FILTER },
-        {
-          $set: {
-            paperType: PaperType.TOPIC_WISE,
-            accessMode:
-              dto.accessMode ?? existing.accessMode ?? AccessMode.FREE,
-            totalQuestions: dto.totalQuestions,
-            durationInMinutes: dto.durationInMinutes,
-            exam: new Types.ObjectId(dto.exam),
-            subject: new Types.ObjectId(dto.subject),
-            topic: new Types.ObjectId(dto.topic),
-            difficultyDistribution: dto.difficultyDistribution,
-            title: dto.title,
-            description: dto.description,
-            generationMode: dto.generationMode || existing.generationMode,
-            questionIds,
-            marksPerQuestion: dto.marksPerQuestion ?? existing.marksPerQuestion,
-            negativeMarking: dto.negativeMarking ?? existing.negativeMarking,
-            passingScore: dto.passingScore,
-            allowRetake: dto.allowRetake,
-            shuffleOptions: dto.shuffleOptions,
-            showResultsImmediately: dto.showResultsImmediately,
-            ...updatedByFields(userId),
-          },
-        },
-        { new: true },
-      )
-      .exec();
-
-    return this.findOne(id, {
-      id: userId,
-      role: UserRole.ADMIN,
-    } as UserResponseDto);
-  }
-
-  async removeTopicWise(
-    id: string,
-    actorUserId?: string,
-  ): Promise<{ message: string }> {
-    const mockTest = await this.mockTestModel
-      .findOneAndUpdate(
-        { _id: id, ...TOPIC_WISE_FILTER },
-        {
-          isDeleted: true,
-          isActive: false,
-          ...updatedByFields(actorUserId),
-        },
-        { new: true },
-      )
-      .exec();
-
-    if (!mockTest) {
-      throw new NotFoundException(`Mock test with ID "${id}" not found`);
-    }
-
-    return { message: 'Mock test deleted successfully' };
-  }
-
   private assertTopic(topic?: string): asserts topic is string {
     if (!topic || !Types.ObjectId.isValid(topic)) {
       throw new BadRequestException({
@@ -382,30 +301,6 @@ export class MockTestsService {
         `Difficulty distribution sum (${sum}) must equal total questions (${dto.totalQuestions})`,
       );
     }
-  }
-
-  private shouldResampleTopicWise(
-    existing: MockTestDocument,
-    dto: CreateTopicWiseMockTestDto,
-  ): boolean {
-    const existingTopic = existing.topic?.toString() || '';
-    const nextTopic = dto.topic;
-    const existingDist = existing.difficultyDistribution || {
-      easy: 0,
-      medium: 0,
-      hard: 0,
-    };
-
-    return (
-      !existing.questionIds?.length ||
-      existing.totalQuestions !== dto.totalQuestions ||
-      existing.exam?.toString() !== dto.exam ||
-      existing.subject?.toString() !== dto.subject ||
-      existingTopic !== nextTopic ||
-      existingDist.easy !== dto.difficultyDistribution.easy ||
-      existingDist.medium !== dto.difficultyDistribution.medium ||
-      existingDist.hard !== dto.difficultyDistribution.hard
-    );
   }
 
   private async sampleQuestionIds(

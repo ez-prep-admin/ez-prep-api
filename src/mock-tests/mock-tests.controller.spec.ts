@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { MockTestsController } from './mock-tests.controller';
 import { MockTestsService } from './mock-tests.service';
+import { MockTestManagementService } from './mock-test-management.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { UserRole } from '../common/enums/user-role.enum';
@@ -16,8 +17,11 @@ describe('MockTestsController', () => {
     findByExamAndSubject: jest.fn(),
     findOne: jest.fn(),
     createTopicWise: jest.fn(),
-    updateTopicWise: jest.fn(),
-    removeTopicWise: jest.fn(),
+  };
+  const managementService = {
+    addDeleteFlags: jest.fn(),
+    rename: jest.fn(),
+    softDelete: jest.fn(),
   };
 
   const user = { id: 'u1', role: UserRole.USER };
@@ -27,7 +31,10 @@ describe('MockTestsController', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [MockTestsController],
-      providers: [{ provide: MockTestsService, useValue: mockTestsService }],
+      providers: [
+        { provide: MockTestsService, useValue: mockTestsService },
+        { provide: MockTestManagementService, useValue: managementService },
+      ],
     })
       .overrideGuard(JwtAuthGuard)
       .useValue({ canActivate: () => true })
@@ -85,10 +92,7 @@ describe('MockTestsController', () => {
     mockTestsService.findByExamAndSubject.mockResolvedValue(page);
     mockTestsService.findOne.mockResolvedValue({ id: 't1' });
     mockTestsService.createTopicWise.mockResolvedValue({ id: 't1' });
-    mockTestsService.updateTopicWise.mockResolvedValue({ id: 't1' });
-    mockTestsService.removeTopicWise.mockResolvedValue({
-      message: 'Mock test deleted successfully',
-    });
+    managementService.rename.mockResolvedValue({ id: 't1', title: 'New' });
 
     await expect(controller.getStats()).resolves.toMatchObject({
       data: { totalTests: 1 },
@@ -114,10 +118,36 @@ describe('MockTestsController', () => {
       controller.create({} as any, admin as any),
     ).resolves.toMatchObject({ data: { id: 't1' } });
     await expect(
-      controller.update('t1', {} as any, admin as any),
-    ).resolves.toMatchObject({ data: { id: 't1' } });
+      controller.rename('t1', { title: 'New' }, admin as any),
+    ).resolves.toMatchObject({ data: { id: 't1', title: 'New' } });
     await expect(controller.remove('t1', admin as any)).resolves.toEqual({
       message: 'Mock test deleted successfully',
     });
+  });
+
+  it('adds delete flags for admins only', async () => {
+    mockTestsService.findAll.mockResolvedValue(page);
+
+    await controller.findAll(
+      1,
+      10,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      user as any,
+    );
+    expect(managementService.addDeleteFlags).not.toHaveBeenCalled();
+
+    await controller.findAll(
+      1,
+      10,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      admin as any,
+    );
+    expect(managementService.addDeleteFlags).toHaveBeenCalledWith(page.data);
   });
 });

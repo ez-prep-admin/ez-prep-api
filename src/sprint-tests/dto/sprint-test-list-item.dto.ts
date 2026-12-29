@@ -16,6 +16,12 @@ export class SprintExamRefDto {
 }
 
 export class SprintTestListItemDto {
+  @ApiPropertyOptional({ description: 'Admin list only' })
+  canDelete?: boolean;
+
+  @ApiPropertyOptional({ description: 'Admin list only' })
+  deleteBlockedReason?: string;
+
   @ApiProperty()
   id: string;
 

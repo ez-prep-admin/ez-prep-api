@@ -20,6 +20,13 @@ import {
   Question,
   QuestionSchema,
 } from '../mock-test-attempts/schemas/question.schema';
+import { MockTestManagementService } from './mock-test-management.service';
+import { Product, ProductSchema } from '../products/schemas/product.schema';
+import {
+  Entitlement,
+  EntitlementSchema,
+} from '../entitlements/schemas/entitlement.schema';
+import { Order, OrderSchema } from '../orders/schemas/order.schema';
 import { AccessModule } from '../access/access-control.module';
 
 @Module({
@@ -28,6 +35,9 @@ import { AccessModule } from '../access/access-control.module';
       { name: MockTest.name, schema: MockTestSchema },
       { name: MockTestAttempt.name, schema: MockTestAttemptSchema },
       { name: Question.name, schema: QuestionSchema },
+      { name: Product.name, schema: ProductSchema },
+      { name: Entitlement.name, schema: EntitlementSchema },
+      { name: Order.name, schema: OrderSchema },
       {
         name: TopicWiseMockTestDraft.name,
         schema: TopicWiseMockTestDraftSchema,
@@ -41,9 +51,14 @@ import { AccessModule } from '../access/access-control.module';
   // Drafts must be registered first. Otherwise GET /mock-tests/:id
   // captures /mock-tests/drafts and Mongoose rejects the id "drafts".
   controllers: [TopicWiseDraftsController, MockTestsController],
-  providers: [MockTestsService, TopicWiseDraftsService],
+  providers: [
+    MockTestsService,
+    TopicWiseDraftsService,
+    MockTestManagementService,
+  ],
   exports: [
     MockTestsService,
+    MockTestManagementService,
     MongooseModule.forFeature([
       { name: MockTest.name, schema: MockTestSchema },
     ]),

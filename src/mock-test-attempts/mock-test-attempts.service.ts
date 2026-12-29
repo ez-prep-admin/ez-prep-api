@@ -576,6 +576,18 @@ export class MockTestAttemptsService {
         : undefined,
     });
 
+    // The test may have been deleted while this attempt was being created.
+    const stillExists = await this.mockTestModel.exists({
+      _id: test._id,
+      isDeleted: { $ne: true },
+    });
+    if (!stillExists) {
+      await this.attemptModel.deleteOne({ _id: attempt._id });
+      throw new NotFoundException(
+        `Mock test with ID "${mockTestId}" not found`,
+      );
+    }
+
     const lockedRows = await this.loadLockedQuestionRows(
       attempt.questions,
       true,
@@ -1183,10 +1195,7 @@ export class MockTestAttemptsService {
     const attempts = await this.attemptModel
       .find(filter)
       .select('-questions -sessions -pauseResumeHistory')
-      .populate(
-        'mockTest',
-        'title totalQuestions durationInMinutes marksPerQuestion',
-      )
+      .populate('mockTest', 'totalQuestions durationInMinutes marksPerQuestion')
       .populate('exam', 'name description hasMultiLingualSupport')
       .populate('subject', 'name description')
       .populate('topic', 'name description')
@@ -1196,7 +1205,6 @@ export class MockTestAttemptsService {
 
     return attempts.map(attempt => {
       const testDoc = attempt.mockTest as unknown as PopulatedDocument & {
-        title?: string;
         totalQuestions?: number;
         marksPerQuestion?: number;
       };
@@ -1224,7 +1232,7 @@ export class MockTestAttemptsService {
         mockTestId:
           attempt.mockTest?._id?.toString() ||
           (typeof attempt.mockTest === 'string' ? attempt.mockTest : ''),
-        mockTestTitle: testDoc?.title || 'Unknown Test',
+        mockTestTitle: attempt.testTitle || 'Unknown Test',
         exam: {
           id: (examDoc?._id as Types.ObjectId)?.toString() || '',
           name: examDoc?.name || '',
