@@ -1,4 +1,9 @@
-import { ArgumentsHost, HttpException, HttpStatus } from '@nestjs/common';
+import {
+  ArgumentsHost,
+  HttpException,
+  HttpStatus,
+  Logger,
+} from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
 import { Error as MongooseError } from 'mongoose';
 import { HttpExceptionFilter } from './http-exception.filter';
@@ -322,5 +327,63 @@ describe('HttpExceptionFilter', () => {
     filter.catch(exception, host);
 
     expect(json.mock.calls[0][0].details).toBeUndefined();
+  });
+
+  it('should log one line per failed request', () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    process.env.NODE_ENV = 'production';
+    filter = new HttpExceptionFilter();
+
+    filter.catch(new Error('explode'), createHost());
+    filter.catch(
+      Object.assign(new Error('mongo boom'), { code: 999 }),
+      createHost(),
+    );
+    filter.catch({ weird: true }, createHost());
+
+    expect(error).toHaveBeenCalledTimes(3);
+    expect(error.mock.calls[0][0]).toBe('GET /test - 500 - explode');
+    expect(error.mock.calls[1][0]).toContain('mongo boom (code 999)');
+    expect(error.mock.calls[2][0]).toContain('{"weird":true}');
+
+    filter.catch(new HttpException('who', 401), createHost());
+    filter.catch(new HttpException('no', 403), createHost());
+
+    expect(log).toHaveBeenCalledWith('GET /test - 401 - HttpException');
+    expect(warn).toHaveBeenCalledWith('GET /test - 403 - no');
+    expect(error).toHaveBeenCalledTimes(3);
+    jest.restoreAllMocks();
+  });
+
+  it('never logs what the client sent on a 400 or 401', () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    const secret = 'Unexpected token, "{"password":hunter2" is not valid JSON';
+
+    filter.catch(new HttpException(secret, 400), createHost());
+    filter.catch(new HttpException(secret, 401), createHost());
+
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('hunter2');
+    jest.restoreAllMocks();
+  });
+
+  it('keeps query strings out of the log', () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const url = '/api/v1/nope?search=someone%40mail.com';
+    const custom = {
+      switchToHttp: () => ({
+        getResponse: () => ({ status: () => ({ json: jest.fn() }) }),
+        getRequest: () => ({ url, method: 'GET' }),
+      }),
+    } as unknown as ArgumentsHost;
+
+    filter.catch(new HttpException(`Cannot GET ${url}`, 404), custom);
+
+    expect(warn).toHaveBeenCalledWith(
+      'GET /api/v1/nope - 404 - Cannot GET /api/v1/nope',
+    );
+    jest.restoreAllMocks();
   });
 });

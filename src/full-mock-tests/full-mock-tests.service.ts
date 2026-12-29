@@ -607,6 +607,8 @@ export class FullMockTestsService {
 
     const query: FilterQuery<MockTestDocument> = {
       paperType: PaperType.FULL_EXAM,
+      // countDocuments skips the schema's soft-delete hook
+      isDeleted: { $ne: true },
     };
     if (examId) {
       query.exam = new Types.ObjectId(examId);

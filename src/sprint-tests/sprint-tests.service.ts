@@ -420,6 +420,8 @@ export class SprintTestsService {
     const skip = (validPage - 1) * validLimit;
     const query: FilterQuery<MockTestDocument> = {
       paperType: PaperType.SPRINT,
+      // countDocuments skips the schema's soft-delete hook
+      isDeleted: { $ne: true },
     };
     if (examId) {
       query.exam = new Types.ObjectId(examId);
@@ -514,33 +516,6 @@ export class SprintTestsService {
       item.questions = await this.toPublishedQuestions(test);
     }
     return item;
-  }
-
-  async removePublished(
-    id: string,
-    actorUserId?: string,
-  ): Promise<{ message: string }> {
-    if (!Types.ObjectId.isValid(id)) {
-      throw new BadRequestException('Invalid mock test ID');
-    }
-
-    const test = await this.mockTestModel
-      .findOneAndUpdate(
-        { _id: id, paperType: PaperType.SPRINT },
-        {
-          isDeleted: true,
-          isActive: false,
-          ...updatedByFields(actorUserId),
-        },
-        { new: true },
-      )
-      .exec();
-
-    if (!test) {
-      throw new NotFoundException('Sprint test not found');
-    }
-
-    return { message: 'Sprint test deleted successfully' };
   }
 
   private async loadHandPickedQuestions(

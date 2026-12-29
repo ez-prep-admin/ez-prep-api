@@ -1,4 +1,5 @@
 import {
+  wrapObserveEndTrace,
   retainEmptyObserveTraces,
   wrapObserveSnapshotInsert,
   wrapObserveTraceEnd,
@@ -46,5 +47,30 @@ describe('Observe collector compatibility', () => {
       'ImportService',
       'enrich',
     );
+  });
+
+  it('drops a failed request without spans quietly', () => {
+    const endTrace = jest.fn();
+    const wrapped = wrapObserveEndTrace(endTrace);
+    const rejected = { traces: [], operationId: '/x' };
+    const succeeded = { traces: [], operationId: '/y' };
+    const traced = { traces: [{}], operationId: '/z' };
+    const registry = {
+      traceSnapshots: new Map([
+        ['rejected', rejected],
+        ['succeeded', succeeded],
+        ['traced', traced],
+      ]),
+    };
+
+    wrapped.call(registry, 'rejected', { statusCode: 401 });
+    wrapped.call(registry, 'succeeded', { statusCode: 200 });
+    wrapped.call(registry, 'traced', { statusCode: 500 });
+    wrapped.call(registry, 'gone', { statusCode: 500 });
+
+    expect(rejected).not.toHaveProperty('operationId');
+    expect(succeeded.operationId).toBe('/y');
+    expect(traced.operationId).toBe('/z');
+    expect(endTrace).toHaveBeenCalledTimes(4);
   });
 });

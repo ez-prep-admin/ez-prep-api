@@ -22,6 +22,9 @@ import {
   ApiNotFoundResponse,
 } from '@nestjs/swagger';
 import { MockTestsService } from './mock-tests.service';
+import { MockTestManagementService } from './mock-test-management.service';
+import { RenameMockTestDto } from './dto/rename-mock-test.dto';
+import { PaperType } from '../common/enums/paper-type.enum';
 import { MockTestResponseDto } from './dto/mock-test-response.dto';
 import { MockTestListItemDto } from './dto/mock-test-list-item.dto';
 import { PaginationMetaDto } from '../common/dto/api-response.dto';
@@ -38,7 +41,10 @@ import { CreateTopicWiseMockTestDto } from './dto/create-topic-wise-mock-test.dt
 @UseGuards(JwtAuthGuard) // All routes require authentication
 @ApiBearerAuth('JWT-auth')
 export class MockTestsController {
-  constructor(private readonly mockTestsService: MockTestsService) {}
+  constructor(
+    private readonly mockTestsService: MockTestsService,
+    private readonly managementService: MockTestManagementService,
+  ) {}
 
   @Get()
   @ApiOperation({
@@ -140,6 +146,9 @@ export class MockTestsController {
       user?.role === UserRole.ADMIN,
       { examId, subjectId, topicId },
     );
+    if (user?.role === UserRole.ADMIN) {
+      await this.managementService.addDeleteFlags(result.data);
+    }
     return {
       message: search
         ? `Mock tests matching "${search}" retrieved successfully`
@@ -524,33 +533,37 @@ export class MockTestsController {
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
   @ApiOperation({
-    summary:
-      'Update a topic-wise mock test and re-sample questions (Admin only)',
+    summary: 'Rename a topic-wise mock test (Admin only)',
+    description:
+      'Only the title can change. Existing attempts keep the title they started with.',
   })
-  async update(
+  async rename(
     @Param('id') id: string,
-    @Body() dto: CreateTopicWiseMockTestDto,
+    @Body() dto: RenameMockTestDto,
     @GetUser() user: UserResponseDto,
-  ): Promise<{ message: string; data: MockTestResponseDto }> {
-    const mockTest = await this.mockTestsService.updateTopicWise(
+  ): Promise<{ message: string; data: { id: string; title: string } }> {
+    const data = await this.managementService.rename(
+      PaperType.TOPIC_WISE,
       id,
-      dto,
+      dto.title,
       user.id,
     );
-    return {
-      message: 'Mock test updated successfully',
-      data: mockTest,
-    };
+    return { message: 'Mock test renamed successfully', data };
   }
 
   @Delete(':id')
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
-  @ApiOperation({ summary: 'Soft delete a topic-wise mock test (Admin only)' })
+  @ApiOperation({
+    summary: 'Soft delete a topic-wise mock test (Admin only)',
+    description:
+      '409 if the test has attempts, purchases or belongs to a product.',
+  })
   async remove(
     @Param('id') id: string,
     @GetUser() user: UserResponseDto,
   ): Promise<{ message: string }> {
-    return this.mockTestsService.removeTopicWise(id, user.id);
+    await this.managementService.softDelete(PaperType.TOPIC_WISE, id, user.id);
+    return { message: 'Mock test deleted successfully' };
   }
 }

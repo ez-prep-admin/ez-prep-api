@@ -15,6 +15,7 @@ import {
   MathpixPollingOptions,
   MathpixStatus,
 } from './mathpix.types';
+import { logPath } from '../../common/http/log-safe';
 
 /**
  * Mathpix API Service
@@ -71,7 +72,7 @@ export class MathpixService {
   ): Promise<MathpixConversionResult> {
     const startTime = Date.now();
 
-    this.logger.log(`[mathpix] Starting PDF conversion: ${pdfUrl}`);
+    this.logger.log(`[mathpix] Starting PDF conversion: ${logPath(pdfUrl)}`);
 
     // Step 1: Submit PDF for processing
     const processResponse = await this.processPdf(pdfUrl, options);

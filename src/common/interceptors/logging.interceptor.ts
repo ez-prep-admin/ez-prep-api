@@ -8,6 +8,9 @@ import {
 import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { Request, Response } from 'express';
+import { isAnswerSaveRequest } from '../http/answer-save';
+import { logPath } from '../http/log-safe';
+import { TimedRequest } from '../http/timed-request';
 
 @Injectable()
 export class LoggingInterceptor implements NestInterceptor {
@@ -20,28 +23,21 @@ export class LoggingInterceptor implements NestInterceptor {
     const { method, url, ip } = request;
     const userAgent = request.get('user-agent') || '';
     const startTime = Date.now();
+    // Failures are logged once, by the exception filter, which reads this.
+    (request as TimedRequest).startedAt = startTime;
 
     return next.handle().pipe(
-      tap({
-        next: () => {
-          const { statusCode } = response;
-          const contentLength = response.get('content-length');
-          const responseTime = Date.now() - startTime;
+      tap(() => {
+        const { statusCode } = response;
+        const contentLength = response.get('content-length');
+        const responseTime = Date.now() - startTime;
+        const line = `${method} ${logPath(url)} ${statusCode} ${contentLength || 0}b - ${responseTime}ms - ${ip} - ${userAgent}`;
 
-          // Log successful requests
-          this.logger.log(
-            `${method} ${url} ${statusCode} ${contentLength || 0}b - ${responseTime}ms - ${ip} - ${userAgent}`,
-          );
-        },
-        error: (_error: Error) => {
-          const responseTime = Date.now() - startTime;
-
-          // Error logging is handled by the exception filter
-          // Just log the timing information
-          this.logger.debug(
-            `${method} ${url} - Error after ${responseTime}ms - ${ip}`,
-          );
-        },
+        if (isAnswerSaveRequest(request)) {
+          this.logger.debug(line);
+        } else {
+          this.logger.log(line);
+        }
       }),
     );
   }

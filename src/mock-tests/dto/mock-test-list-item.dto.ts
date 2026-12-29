@@ -67,6 +67,14 @@ export class TopicSummaryDto {
 }
 
 export class MockTestListItemDto {
+  @ApiPropertyOptional({ description: 'Admin list only' })
+  @Expose()
+  canDelete?: boolean;
+
+  @ApiPropertyOptional({ description: 'Admin list only' })
+  @Expose()
+  deleteBlockedReason?: string;
+
   @ApiProperty({
     description: 'Unique identifier for the mock test',
     example: '64f123456789abcdef123456',

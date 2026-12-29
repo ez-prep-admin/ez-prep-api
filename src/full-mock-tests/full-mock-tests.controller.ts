@@ -30,6 +30,9 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
+import { MockTestManagementService } from '../mock-tests/mock-test-management.service';
+import { RenameMockTestDto } from '../mock-tests/dto/rename-mock-test.dto';
+import { PaperType } from '../common/enums/paper-type.enum';
 import { GetUser } from '../auth/decorators/get-user.decorator';
 import { UserRole } from '../common/enums/user-role.enum';
 import { UserResponseDto } from '../users/dto/user-response.dto';
@@ -51,7 +54,10 @@ import { DraftListItemDto } from './dto/draft-list-item.dto';
 @ApiBearerAuth('JWT-auth')
 @ApiUnauthorizedResponse({ description: 'JWT required' })
 export class FullMockTestsController {
-  constructor(private readonly fullMockTestsService: FullMockTestsService) {}
+  constructor(
+    private readonly fullMockTestsService: FullMockTestsService,
+    private readonly managementService: MockTestManagementService,
+  ) {}
 
   @Get('exams')
   @UseGuards(RolesGuard)
@@ -530,6 +536,9 @@ Ordered by free papers first (\`accessMode: FREE\` before \`ENTITLED\`), then ea
       user?.id,
       user?.role === UserRole.ADMIN,
     );
+    if (user?.role === UserRole.ADMIN) {
+      await this.managementService.addDeleteFlags(result.data);
+    }
     return {
       message: 'Full mock tests retrieved successfully',
       data: result.data,
@@ -580,5 +589,44 @@ Take-test: \`POST /mock-test-attempts/start\` or \`GET /mock-test-attempts/{id}/
       message: 'Full mock test retrieved successfully',
       data: test,
     };
+  }
+
+  @Patch(':id')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Rename a published full mock test (Admin)',
+    description:
+      'Only the title can change. Existing attempts keep the title they started with.',
+  })
+  async rename(
+    @Param('id') id: string,
+    @Body() dto: RenameMockTestDto,
+    @GetUser() user: UserResponseDto,
+  ): Promise<{ message: string; data: { id: string; title: string } }> {
+    const data = await this.managementService.rename(
+      PaperType.FULL_EXAM,
+      id,
+      dto.title,
+      user.id,
+    );
+    return { message: 'Full mock test renamed successfully', data };
+  }
+
+  @Delete(':id')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Soft delete a published full mock test (Admin)',
+    description:
+      '409 if the test has attempts, purchases or belongs to a product.',
+  })
+  @ApiParam({ name: 'id', description: 'Published full mock test ID' })
+  async remove(
+    @Param('id') id: string,
+    @GetUser() user: UserResponseDto,
+  ): Promise<{ message: string }> {
+    await this.managementService.softDelete(PaperType.FULL_EXAM, id, user.id);
+    return { message: 'Full mock test deleted successfully' };
   }
 }

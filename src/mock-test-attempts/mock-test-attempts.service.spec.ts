@@ -157,8 +157,9 @@ describe('MockTestAttemptsService', () => {
     findById: jest.fn(),
     create: jest.fn(),
     updateOne: jest.fn(),
+    deleteOne: jest.fn(),
   };
-  const mockTestModel: any = { findById: jest.fn() };
+  const mockTestModel: any = { findById: jest.fn(), exists: jest.fn() };
   const questionModel: any = { find: jest.fn() };
   const imageUrlResolver = {
     resolveMany: jest.fn().mockResolvedValue([null, null, null]),
@@ -198,6 +199,8 @@ describe('MockTestAttemptsService', () => {
     attemptModel.create.mockReset();
     attemptModel.updateOne.mockReset();
     mockTestModel.findById.mockReset();
+    mockTestModel.exists.mockReset().mockResolvedValue({ _id: TEST_ID });
+    attemptModel.deleteOne.mockReset().mockResolvedValue({});
     questionModel.find.mockReset();
     imageUrlResolver.resolveMany.mockResolvedValue([null, null, null]);
     analyticsService.invalidateDashboardCache.mockResolvedValue(undefined);
@@ -237,6 +240,18 @@ describe('MockTestAttemptsService', () => {
         service.startAttempt({ mockTestId: TEST_ID }, USER_ID),
       ).rejects.toThrow(BadRequestException);
       expect(accessControlService.canAccessMockTest).not.toHaveBeenCalled();
+    });
+
+    it('should discard the attempt if the test was deleted meanwhile', async () => {
+      mockTestModel.findById.mockReturnValue(chainable(makeTest()));
+      mockTestModel.exists.mockResolvedValue(null);
+      attemptModel.findOne.mockReturnValue(chainable(null));
+      attemptModel.create.mockResolvedValue(makeAttempt());
+
+      await expect(
+        service.startAttempt({ mockTestId: TEST_ID }, USER_ID),
+      ).rejects.toThrow(NotFoundException);
+      expect(attemptModel.deleteOne).toHaveBeenCalled();
     });
 
     it('ENFORCED deny → ForbiddenException with ENTITLEMENT_REQUIRED', async () => {

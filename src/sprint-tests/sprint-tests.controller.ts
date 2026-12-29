@@ -30,6 +30,9 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
+import { MockTestManagementService } from '../mock-tests/mock-test-management.service';
+import { RenameMockTestDto } from '../mock-tests/dto/rename-mock-test.dto';
+import { PaperType } from '../common/enums/paper-type.enum';
 import { GetUser } from '../auth/decorators/get-user.decorator';
 import { UserRole } from '../common/enums/user-role.enum';
 import { UserResponseDto } from '../users/dto/user-response.dto';
@@ -52,7 +55,10 @@ import { SprintTestListItemDto } from './dto/sprint-test-list-item.dto';
 @ApiBearerAuth('JWT-auth')
 @ApiUnauthorizedResponse({ description: 'JWT required' })
 export class SprintTestsController {
-  constructor(private readonly sprintTestsService: SprintTestsService) {}
+  constructor(
+    private readonly sprintTestsService: SprintTestsService,
+    private readonly managementService: MockTestManagementService,
+  ) {}
 
   @Post('drafts')
   @UseGuards(RolesGuard)
@@ -371,6 +377,9 @@ Students then see it on \`GET /sprint-tests\` and take it with \`POST /mock-test
       user?.id,
       user?.role === UserRole.ADMIN,
     );
+    if (user?.role === UserRole.ADMIN) {
+      await this.managementService.addDeleteFlags(result.data);
+    }
     return {
       message: 'Sprint tests retrieved successfully',
       data: result.data,
@@ -400,23 +409,42 @@ Students then see it on \`GET /sprint-tests\` and take it with \`POST /mock-test
     return { message: 'Sprint test retrieved successfully', data: test };
   }
 
+  @Patch(':id')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Rename a published sprint test (Admin)',
+    description:
+      'Only the title can change. Existing attempts keep the title they started with.',
+  })
+  async rename(
+    @Param('id') id: string,
+    @Body() dto: RenameMockTestDto,
+    @GetUser() user: UserResponseDto,
+  ): Promise<{ message: string; data: { id: string; title: string } }> {
+    const data = await this.managementService.rename(
+      PaperType.SPRINT,
+      id,
+      dto.title,
+      user.id,
+    );
+    return { message: 'Sprint test renamed successfully', data };
+  }
+
   @Delete(':id')
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
   @ApiOperation({
     summary: 'Soft delete a published sprint test (Admin)',
     description:
-      'Sets isDeleted and isActive false. Topic-wise and full-exam ids return 404.',
+      '409 if the test has attempts, purchases or belongs to a product.',
   })
   @ApiParam({ name: 'id', description: 'Published sprint test ID' })
-  @ApiOkResponse({ description: 'Sprint test deleted' })
-  @ApiNotFoundResponse({ description: 'Not a published sprint paper' })
-  @ApiBadRequestResponse({ description: 'Invalid ID' })
-  @ApiForbiddenResponse({ description: 'Admin role required' })
   async remove(
     @Param('id') id: string,
     @GetUser() user: UserResponseDto,
   ): Promise<{ message: string }> {
-    return this.sprintTestsService.removePublished(id, user.id);
+    await this.managementService.softDelete(PaperType.SPRINT, id, user.id);
+    return { message: 'Sprint test deleted successfully' };
   }
 }

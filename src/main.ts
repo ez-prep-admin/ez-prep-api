@@ -6,6 +6,7 @@ import { useContainer } from 'class-validator';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { CommerceConfigService } from './commerce/commerce-config.service';
+import { resolveLogLevels } from './common/config/log-levels';
 import { securityConfig, getCorsConfig } from './common/config/security.config';
 import { ObserveInstrument } from './common/observability/observe.config';
 import { observeEnabled } from './common/observability/observe.policy';
@@ -49,6 +50,7 @@ async function bootstrap() {
     // NestJs Observability for monitoring and logging
     const app = await NestFactory.create(AppModule, {
       rawBody: true,
+      logger: resolveLogLevels(),
       ...(observeEnabled() ? { instrument: ObserveInstrument } : {}),
     });
     const configService = app.get(ConfigService);
