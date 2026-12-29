@@ -77,16 +77,39 @@ describe('NestJS Observe send policy', () => {
     expect(shouldIgnoreObserveHttp({})).toBe(false);
   });
 
-  it('skips per-request plumbing and keeps application services', () => {
+  it('traces controllers only', () => {
     class LoggingInterceptor {}
     class ImportService {}
+    class ImportController {}
     expect(shouldSkipObserveInstrumentation(new LoggingInterceptor())).toBe(
       true,
     );
-    expect(shouldSkipObserveInstrumentation(new ImportService())).toBe(false);
+    expect(shouldSkipObserveInstrumentation(new ImportService())).toBe(true);
+    expect(shouldSkipObserveInstrumentation(new ImportController())).toBe(
+      false,
+    );
+    expect(shouldSkipObserveInstrumentation(() => undefined)).toBe(true);
     expect(shouldSkipObserveInstrumentation(null)).toBe(false);
     expect(shouldSkipObserveInstrumentation('LoggingInterceptor')).toBe(false);
-    expect(shouldSkipObserveInstrumentation(Object.create(null))).toBe(false);
+    expect(shouldSkipObserveInstrumentation(Object.create(null))).toBe(true);
+  });
+
+  it('ignores preflights, non-API URLs and answer saving', () => {
+    for (const req of [
+      { url: '/api/v1/mock-tests', method: 'OPTIONS' },
+      { url: '/wp-login.php', method: 'GET' },
+      { url: '/', method: 'GET' },
+      { url: '/api/v1/mock-test-attempts/abc/answer', method: 'PATCH' },
+    ]) {
+      expect(shouldIgnoreObserveHttp(req)).toBe(true);
+    }
+    for (const req of [
+      { url: '/api/v1', method: 'GET' },
+      { url: '/api/v1/mock-test-attempts/abc/submit', method: 'POST' },
+      { url: '/api/v1/webhooks/payments/razorpay', method: 'POST' },
+    ]) {
+      expect(shouldIgnoreObserveHttp(req)).toBe(false);
+    }
   });
 
   it('includes an optional release marker when one is set', () => {

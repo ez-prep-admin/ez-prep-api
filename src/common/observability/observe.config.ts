@@ -39,6 +39,8 @@ export function createObserveRootModule(
     serviceId: options.serviceId,
     serviceVersion: options.serviceVersion,
     forwardLogs: options.forwardLogs,
+    // Added to the built-in rules. Admin searches are by name, email or phone.
+    redaction: { keys: ['search'] },
     http: {
       ignore: shouldIgnoreObserveHttp,
       tags: {

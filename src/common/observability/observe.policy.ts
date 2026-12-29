@@ -1,29 +1,22 @@
+import { isAnswerSaveRequest } from '../http/answer-save';
+
 /**
  * Decides what ez-prep-api sends to NestJS Observe.
  *
  * PM2 keeps every Nest logger line on stdout. Log forwarding is off, so those
  * lines are not observability events. The free plan counts each real request
- * and each instrumented provider method. Health checks, Swagger, and the
- * per-request plumbing (guards, interceptors, the exception filter) are left
- * out so the 300k allowance is spent on application work.
+ * and each instrumented provider method, so only controllers are instrumented:
+ * a request costs about two events, and an error thrown by a service still
+ * reaches Observe with its stack through the controller span. Health checks,
+ * Swagger, preflights, non-API URLs and answer saving are not traced at all.
+ *
+ * Errors thrown before the controller runs (guards, pipes) are not sent. They
+ * stay in the PM2 logs.
  *
  * The SDK chooses whether to record a request before it knows the status code,
  * so successful API calls are still traced. Dropping them here would also drop
  * the errors on those routes.
  */
-
-export const OBSERVE_SKIPPED_PROVIDERS = new Set([
-  'LoggingInterceptor',
-  'TimeoutInterceptor',
-  'HttpExceptionFilter',
-  'ThrottlerGuard',
-  'JwtAuthGuard',
-  'OptionalJwtAuthGuard',
-  'RolesGuard',
-  'ErrorHandlingGuard',
-  'JwtStrategy',
-  'EnhancedValidationPipe',
-]);
 
 export interface ObserveRuntimeOptions {
   appKey: string;
@@ -47,20 +40,30 @@ export function shouldIgnoreObserveHttp(req: {
   url?: string;
   method?: string;
 }): boolean {
-  const path = observeRequestPath(req.url ?? '');
-  if (path === '/api/v1/health' || path === '/favicon.ico') {
+  if (req.method === 'OPTIONS' || isAnswerSaveRequest(req)) {
     return true;
   }
-  return path === '/api/docs' || path.startsWith('/api/docs/');
+  const path = observeRequestPath(req.url ?? '').toLowerCase();
+  if (!path) {
+    return false;
+  }
+  if (path === '/api/v1/health') {
+    return true;
+  }
+  return path !== '/api/v1' && !path.startsWith('/api/v1/');
 }
 
+/** Everything except controllers is left unwrapped. */
 export function shouldSkipObserveInstrumentation(instance: unknown): boolean {
+  if (typeof instance === 'function') {
+    return true;
+  }
   if (instance === null || typeof instance !== 'object') {
     return false;
   }
   const name = (instance as { constructor?: { name?: string } }).constructor
     ?.name;
-  return typeof name === 'string' && OBSERVE_SKIPPED_PROVIDERS.has(name);
+  return !name?.endsWith('Controller');
 }
 
 export function observeCredentialsPresent(

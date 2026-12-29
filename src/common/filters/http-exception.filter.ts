@@ -10,6 +10,8 @@ import { Request, Response } from 'express';
 import { ThrottlerException } from '@nestjs/throttler';
 import { MongoError } from 'mongodb';
 import { Error as MongooseError } from 'mongoose';
+import { logPath, logText } from '../http/log-safe';
+import { TimedRequest } from '../http/timed-request';
 
 interface ValidationErrorDetail {
   field?: string;
@@ -130,12 +132,6 @@ export class HttpExceptionFilter implements ExceptionFilter {
       message = this.isProduction
         ? 'An unexpected error occurred. Please try again later.'
         : exception.message;
-
-      // Log the full error for debugging
-      this.logger.error(
-        `Unexpected Error: ${exception.message}`,
-        exception.stack,
-      );
     } else {
       // Handle completely unknown errors
       status = HttpStatus.INTERNAL_SERVER_ERROR;
@@ -143,11 +139,6 @@ export class HttpExceptionFilter implements ExceptionFilter {
         ? 'An unexpected error occurred. Please try again later.'
         : 'Internal server error';
       error = 'UnknownError';
-
-      this.logger.error(
-        `Unknown error type: ${JSON.stringify(exception)}`,
-        exception instanceof Error ? exception.stack : undefined,
-      );
     }
 
     // Build error response
@@ -166,7 +157,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     }
 
     // Log errors appropriately
-    this.logError(status, request, message, exception);
+    this.logError(status, request, error, message, exception);
 
     response.status(status).json(errorResponse);
   }
@@ -213,7 +204,6 @@ export class HttpExceptionFilter implements ExceptionFilter {
         };
 
       default:
-        this.logger.error(`MongoDB Error (code ${code}): ${error.message}`);
         return {
           status: HttpStatus.INTERNAL_SERVER_ERROR,
           message: this.isProduction
@@ -265,27 +255,58 @@ export class HttpExceptionFilter implements ExceptionFilter {
   }
 
   /**
-   * Log errors with appropriate level
+   * The one log line a failed request gets.
    */
   private logError(
     status: number,
-    request: Request,
+    request: TimedRequest,
+    error: string,
     message: string | string[],
     exception: unknown,
   ): void {
-    const logMessage = `${request.method} ${request.url} - ${status}`;
+    const timing = request.startedAt
+      ? ` - ${Date.now() - request.startedAt}ms`
+      : '';
+    const source = request.ip ? ` - ${request.ip}` : '';
+    const prefix = `${request.method} ${logPath(request.url)} - ${status}${timing}${source}`;
 
     if (status >= 500) {
-      // Server errors - log as error
+      // Server errors - log as error, with the real reason rather than the
+      // generic text sent to the client in production.
       this.logger.error(
-        `${logMessage} - ${this.stringifyMessage(message)}`,
+        `${prefix} - ${logText(this.describeFailure(message, exception))}`,
         exception instanceof Error ? exception.stack : undefined,
       );
-    } else if (status >= 400 && status !== 400 && status !== 401) {
-      // Client errors except validation (400) and auth (401) - log as warning
-      this.logger.warn(`${logMessage} - ${this.stringifyMessage(message)}`);
+    } else if (status === 400 || status === 401) {
+      // Routine validation and auth failures: the error type only. A message
+      // can quote what the client sent - a malformed JSON body puts part of
+      // itself, password included, in the parser's message.
+      this.logger.log(`${prefix} - ${error}`);
+    } else if (status >= 400) {
+      this.logger.warn(
+        `${prefix} - ${logText(this.stringifyMessage(message))}`,
+      );
     }
-    // Validation and auth errors are not logged to avoid spam
+  }
+
+  private describeFailure(
+    message: string | string[],
+    exception: unknown,
+  ): string {
+    if (exception instanceof HttpException) {
+      return this.stringifyMessage(message);
+    }
+    if (exception instanceof Error) {
+      const code = (exception as { code?: unknown }).code;
+      return code === undefined
+        ? exception.message
+        : `${exception.message} (code ${String(code)})`;
+    }
+    try {
+      return `Unknown error: ${JSON.stringify(exception)}`;
+    } catch {
+      return `Unknown error: ${String(exception)}`;
+    }
   }
 
   /**

@@ -9,6 +9,12 @@ import { dirname, join } from 'node:path';
  * validation. Background work that outlives the HTTP request also tries to
  * close spans after the snapshot is gone; that miss is expected and is not
  * logged.
+ *
+ * Only controllers are instrumented, so a request rejected by a guard or a
+ * pipe has no spans. The SDK would report that as a missing "instrument"
+ * option on every such request; for failed requests it is expected, so the
+ * trace is dropped quietly. A successful request without spans is still
+ * reported.
  */
 
 type TraceEntry = { t?: unknown };
@@ -22,6 +28,12 @@ type SnapshotBuffer = {
 
 type TraceRegistry = {
   traceSnapshots: { has(traceId: string): boolean };
+};
+
+type TraceSnapshot = { traces: unknown[]; operationId?: string };
+
+type EndTraceRegistry = {
+  traceSnapshots: { get(traceId: string): TraceSnapshot | undefined };
 };
 
 const logger = new Logger('ObserveCollectorCompatibility');
@@ -61,6 +73,20 @@ export function wrapObserveTraceEnd(
       return;
     }
     return endStep.apply(this, args);
+  };
+}
+
+export function wrapObserveEndTrace(
+  endTrace: (this: EndTraceRegistry, ...args: unknown[]) => void,
+): (this: EndTraceRegistry, ...args: unknown[]) => void {
+  return function (this: EndTraceRegistry, ...args: unknown[]) {
+    const [traceId, opts] = args as [string, { statusCode?: number }?];
+    const snapshot = this.traceSnapshots.get(traceId);
+    if (snapshot?.traces?.length === 0 && (opts?.statusCode ?? 0) >= 400) {
+      // Without an operationId the SDK discards the trace without logging.
+      delete snapshot.operationId;
+    }
+    return endTrace.apply(this, args);
   };
 }
 
@@ -108,6 +134,12 @@ export function installObserveCollectorCompatibility(): void {
     registryPrototype.internalEndTraceStep = wrapObserveTraceEnd(
       registryPrototype.internalEndTraceStep as (
         this: TraceRegistry,
+        ...args: unknown[]
+      ) => void,
+    );
+    registryPrototype.endTrace = wrapObserveEndTrace(
+      registryPrototype.endTrace as (
+        this: EndTraceRegistry,
         ...args: unknown[]
       ) => void,
     );
